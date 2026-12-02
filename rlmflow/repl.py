@@ -114,7 +114,16 @@ class Repl:
     def can_launch(self) -> bool:
         """Whether the run may launch runs: its agent's ``max_depth`` isn't reached."""
         depth = self.agent.max_depth
-        return depth > 0 and len(self.root.lineage()) - 1 < depth
+        if depth <= 0:
+            return False
+        # Non-launchable ancestors (e.g. an internal root controller) don't consume depth.
+        ancestors = self.root.lineage()[:-1]
+        effective_depth = sum(
+            1
+            for anc in ancestors
+            if (ag := self.flow.agents.get(anc.agent)) is None or ag.launchable
+        )
+        return effective_depth < depth
 
     def running(self) -> list[AgentRoot]:
         """Runs this one launched whose results haven't reached it yet."""
@@ -241,11 +250,13 @@ def record_metadata(
     stored = strict_json(value, f"metadata {key!r}")
     if not append:
         target.metadata[key] = stored
-        return
-    existing = target.metadata.setdefault(key, [])
-    if not isinstance(existing, list):
-        raise TypeError(f"metadata {key!r} is not a list")
-    existing.append(stored)
+    else:
+        existing = target.metadata.setdefault(key, [])
+        if not isinstance(existing, list):
+            raise TypeError(f"metadata {key!r} is not a list")
+        existing.append(stored)
+    if target.graph is not None:
+        target.graph._mark_metadata_dirty(target.id)
 
 
 __all__ = ["Repl", "attach_image", "current_repl", "record_metadata", "running"]

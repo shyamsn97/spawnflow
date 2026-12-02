@@ -111,6 +111,18 @@ Hooks run in list order. The first `Stop` and the first refusal win; nodes from 
 
 `Budget`, `Checkpoint` and `LiveTree` are hooks.
 
+To attach a hook to a stream that is already running, use `flow.add_hook(g, hook)`. It runs `start` right away, and from then on the hook is asked and told like the others; its `end` runs when the stream ends. `flow.remove_hook(g, hook)` detaches it and runs `end` at once, and `flow.has_hook(g, hook)` checks whether that exact object is attached. All three work from any thread, including a running node's code. Use them for hooks that belong to a run started mid-stream:
+
+```python
+attempt = g.start("try this", agent="v007")
+budget = Budget(tokens=50_000, seconds=600, root=attempt)  # time counts from attempt.created_at
+flow.add_hook(g, budget)
+...
+flow.remove_hook(g, budget)  # once attempt is done; every step asks every attached hook
+```
+
+A removed `Budget`'s pending time limit does nothing.
+
 ## Workers versus Runtime
 
 `Flow(workers=n)` bounds how many model calls run at once; by default there is no bound. `Runtime` places code: one REPL per agent, in a worker process, container or sandbox. A parent awaiting its children holds neither.

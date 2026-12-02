@@ -94,11 +94,19 @@ class _Edit:
         self.g = g
         self.inv = Invalidation()
 
+    def _resolve_target(self, node_id: str) -> Node | None:
+        target = self.g._nodes.get(node_id)
+        if target is not None:
+            return target
+        if node_id in self.g:
+            return self.g.node(node_id)
+        return None
+
     def follow(self, node: Node, *, changed: bool) -> None:
         """Apply ``RULES`` to the edges out of ``node``, which was dropped or changed."""
         g = self.g
         for edge in g.edges(source=node.id):
-            target = g._nodes.get(edge.target)
+            target = self._resolve_target(edge.target)
             rule = RULES.get(edge.kind)
             if rule is None:
                 if not changed:
@@ -118,11 +126,12 @@ class _Edit:
 
     def cut(self, root: AgentRoot, keep: int) -> None:
         """Keep ``root``'s first ``keep`` own nodes; drop the rest and what they caused."""
-        own = self.g._chains[root.id]
+        own = self.g._ensure_chain(root.id)
         dropped = own[keep:]
         if not dropped:
             return
         del own[keep:]
+        self.g._mark_rewound(root.id)
         self.inv._add("rewound", root.id)
         for node in reversed(dropped):
             self.drop(node)
@@ -130,6 +139,7 @@ class _Edit:
     def drop(self, node: Node) -> None:
         if self.g._nodes.pop(node.id, None) is None:
             return
+        self.g._node_roots.pop(node.id, None)
         node.graph = None
         self.inv._add("dropped", node.id)
         self.follow(node, changed=False)
@@ -138,7 +148,9 @@ class _Edit:
 
     def retract(self, node: Node) -> None:
         """Take a node back: rewind its run to before it."""
-        own = self.g._chains.get(node.root_id, [])
+        if node.root_id not in self.g._roots:
+            return
+        own = self.g._ensure_chain(node.root_id)
         if node in own:
             self.cut(self.g._roots[node.root_id], own.index(node))
 
@@ -148,7 +160,9 @@ class _Edit:
         for edge in self.g.edges(kind=RETURN, target=node.id):
             self.g._unlink(edge)
         self.follow(node, changed=True)
-        self.cut(root, self.g._chains[root.id].index(node) + 1)
+        own = self.g._ensure_chain(root.id)
+        self.cut(root, own.index(node) + 1)
+        self.g._mark_rewound(root.id)
         node.output, node.result, node.error, node.state = "", None, False, READY
         for key in RUN_DATA:
             node.data.pop(key, None)
@@ -160,11 +174,52 @@ class _Edit:
         g = self.g
         if root.id not in g._roots:
             return
+        if root.id not in g._chains:
+            # Remove an unloaded agent without reading its nodes.jsonl from disk.
+            outgoing = [
+                edge
+                for edge in g.edges()
+                if g._node_roots.get(edge.source) == root.id or edge.source == root.id
+            ]
+            for edge in outgoing:
+                target = self._resolve_target(edge.target)
+                rule = RULES.get(edge.kind)
+                g._unlink(edge)
+                if rule is None or target is None:
+                    continue
+                action = rule[0]
+                if action == REMOVE_ROOT:
+                    self.remove_root(target)
+                elif action == RERUN_TARGET:
+                    self.rerun(target) if target.runs_code else self.retract(target)
+                elif action == RETRACT_TARGET:
+                    self.retract(target)
+            for edge in list(g.edges()):
+                if (
+                    g._node_roots.get(edge.target) == root.id
+                    or edge.target == root.id
+                    or g._node_roots.get(edge.source) == root.id
+                    or edge.source == root.id
+                ):
+                    g._unlink(edge)
+            g._nodes.pop(root.id, None)
+            root.graph = None
+            self.inv._add("dropped", root.id)
+            del g._roots[root.id]
+            g._summaries.pop(root.id, None)
+            g._children.pop(root.id, None)
+            g._removed_roots.add(root.id)
+            self.inv._add("removed", root.id)
+            if root.id in self.inv.rewound:
+                self.inv.rewound.remove(root.id)
+            return
         self.cut(root, 1)
         self.drop(root)
         del g._roots[root.id]
         del g._chains[root.id]
+        g._summaries.pop(root.id, None)
         g._children.pop(root.id, None)
+        g._removed_roots.add(root.id)
         self.inv._add("removed", root.id)
         if root.id in self.inv.rewound:
             self.inv.rewound.remove(root.id)
@@ -187,12 +242,14 @@ def edit(g: Graph, node: Node, **fields: Any) -> Invalidation:
     if isinstance(node, AgentRoot) and "text" in fields:
         node.task = node.text
     node.version += 1
+    g._mark_rewound(node.root_id)
     change = _Edit(g)
     if node.runs_code and ("code" in fields or "input" in fields):
         change.rerun(node)
     else:
         change.follow(node, changed=True)
-        change.cut(g._roots[node.root_id], g._chains[node.root_id].index(node) + 1)
+        own = g._ensure_chain(node.root_id)
+        change.cut(g._roots[node.root_id], own.index(node) + 1)
         change.inv._add("rewound", node.root_id)
     return change.inv
 
@@ -226,7 +283,7 @@ def fork(g: Graph, node: Node) -> Invalidation:
     effects = [edge for edge in g.edges(source=node.id) if edge.kind in (SPAWN, WRITE)]
     if not isinstance(node, AgentRoot) and node.runs_code and effects:
         for edge in effects:
-            target = g._nodes.get(edge.target)
+            target = change._resolve_target(edge.target)
             if target is None:
                 continue
             if edge.kind == SPAWN:
@@ -236,7 +293,8 @@ def fork(g: Graph, node: Node) -> Invalidation:
         node.calls = []
         change.rerun(node)
     else:
-        change.cut(root, g._chains[root.id].index(node) + 1)
+        own = g._ensure_chain(root.id)
+        change.cut(root, own.index(node) + 1)
     return change.inv
 
 
@@ -273,7 +331,8 @@ def replace(
     replaced = [
         edge.source
         for edge in g.edges(kind=RETURN, target=node.id)
-        if old is not None and g._nodes[edge.source].root_id == old.id
+        if old is not None
+        and (g._node_roots.get(edge.source) or g.node(edge.source).root_id) == old.id
     ]
     call_key = entry.get("key")
     bound = (

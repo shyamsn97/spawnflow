@@ -358,14 +358,16 @@ def test_save_and_load_round_trip_nodes_edges_histories_and_blobs(tmp_path):
     g.unlink(gone)
     message = g.send(peer, "queued", by=code_node, n=3)
 
+    import sqlite3
+
     run = g.save(tmp_path / "run")
-    assert sorted(path.name for path in run.iterdir()) == ["blobs", "graph.json"]
-    assert len(list((run / "blobs").iterdir())) == 1
-    graph_text = (run / "graph.json").read_text()
-    assert "x" * 70_000 not in graph_text
-    document = json.loads(graph_text)
-    assert document["format"] == persistence.FORMAT_VERSION == 8
-    assert set(document) == {"format", "id", "metadata", "nodes", "edges"}
+    assert (run / "graph.db").is_file()
+    with sqlite3.connect(run / "graph.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 1
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        assert int(meta["format"]) == persistence.FORMAT_VERSION == 9
+        records_text = "\n".join(r for (r,) in conn.execute("SELECT record FROM nodes").fetchall())
+        assert "x" * 70_000 not in records_text
     loaded = Graph.load(run)
 
     assert loaded.id == g.id
@@ -447,43 +449,43 @@ def test_a_node_that_was_running_loads_ready_to_run_again(tmp_path):
 
 
 def test_load_validates_that_every_node_belongs_to_an_agent(tmp_path):
+    import sqlite3
+
     g = Graph()
     root = g.start("task")
     reply = g.append(root, Node("assistant", "hi"))
     other = g.start("other", name="other")
     g.link("note", reply, other)
     run = g.save(tmp_path / "run")
-    original = json.loads((run / "graph.json").read_text())
 
-    def load(edit) -> Graph:
-        document = json.loads(json.dumps(original))
-        edit(document)
-        (run / "graph.json").write_text(json.dumps(document))
-        return Graph.load(run)
+    def tamper(sql: str, params: tuple = ()) -> None:
+        fresh = g.save(tmp_path / f"case_{abs(hash((sql, params)))}")
+        with sqlite3.connect(fresh / "graph.db") as conn:
+            conn.execute(sql, params)
+        Graph.load(fresh, lazy=False)
 
-    def record(document, node):
-        return next(item for item in document["nodes"] if item["id"] == node.id)
+    with sqlite3.connect(run / "graph.db") as conn:
+        reply_rec = json.loads(
+            conn.execute("SELECT record FROM nodes WHERE id = ?", (reply.id,)).fetchone()[0]
+        )
+        other_rec = json.loads(
+            conn.execute("SELECT record FROM nodes WHERE id = ?", (other.id,)).fetchone()[0]
+        )
 
-    def orphan(document):
-        record(document, reply)["owner"] = "node_missing"
-
-    def early(document):
-        record(document, reply)["seq"] = -5
-
-    def stray(document):
-        record(document, other)["owner"] = root.id
-
-    def dangle(document):
-        document["edges"][0]["target"] = "node_missing"
-
+    bad_owner = json.dumps({**reply_rec, "owner": "node_missing"})
     with pytest.raises(GraphError, match="missing agent root"):
-        load(orphan)
+        tamper("UPDATE nodes SET record = ? WHERE id = ?", (bad_owner, reply.id))
+
+    bad_seq = json.dumps({**reply_rec, "seq": -5})
     with pytest.raises(GraphError, match="comes before its agent root"):
-        load(early)
+        tamper("UPDATE nodes SET record = ? WHERE id = ?", (bad_seq, reply.id))
+
+    bad_root = json.dumps({**other_rec, "owner": root.id})
     with pytest.raises(GraphError, match="must name itself as root"):
-        load(stray)
+        tamper("UPDATE agents SET record = ? WHERE root_id = ?", (bad_root, other.id))
+
     with pytest.raises(GraphError, match="points at missing"):
-        load(dangle)
+        tamper("UPDATE edges SET target = 'node_missing'")
 
 
 def test_a_saved_fork_keeps_where_it_came_from_and_its_repls(tmp_path):
@@ -499,13 +501,16 @@ def test_a_saved_fork_keeps_where_it_came_from_and_its_repls(tmp_path):
 
 
 def test_load_refuses_older_formats(tmp_path):
+    import sqlite3
+
     g = Graph()
     g.start("task")
     run = g.save(tmp_path / "run")
-    document = json.loads((run / "graph.json").read_text())
-    document["format"] = 6
-    (run / "graph.json").write_text(json.dumps(document))
-    with pytest.raises(ValueError, match="run format 6, and this rlmflow reads only formats 7, 8"):
+    with sqlite3.connect(run / "graph.db") as conn:
+        conn.execute("UPDATE meta SET value = '6' WHERE key = 'format'")
+    with pytest.raises(
+        ValueError, match="run format 6, and this rlmflow reads only formats 7, 8, 9"
+    ):
         Graph.load(run)
 
 

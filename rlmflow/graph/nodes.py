@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterator
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -103,6 +104,65 @@ class LLMUsage:
         )
 
 
+class _MetadataDict(dict[str, Any]):
+    """A ``dict`` that notifies its owning ``Node``'s graph on top-level mutations.
+
+    Mutating a nested container in place (e.g. ``node.metadata['x'].append(1)``) is
+    not detected automatically — reassign the key or use ``record_metadata``.
+    """
+
+    __slots__ = ("_node",)
+
+    def __init__(self, initial: Any = (), *, node: Node | None = None) -> None:
+        super().__init__(initial or {})
+        self._node = node
+
+    def _touch(self) -> None:
+        node = self._node
+        if node is not None and node.graph is not None:
+            node.graph._mark_metadata_dirty(node.id)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._touch()
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        self._touch()
+        super().__delitem__(key)
+
+    def clear(self) -> None:
+        if self:
+            self._touch()
+        super().clear()
+
+    def pop(self, *args: Any) -> Any:
+        has_key = bool(args) and args[0] in self
+        result = super().pop(*args)
+        if has_key:
+            self._touch()
+        return result
+
+    def popitem(self) -> tuple[str, Any]:
+        result = super().popitem()
+        self._touch()
+        return result
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        if key not in self:
+            self._touch()
+        return super().setdefault(key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if args or kwargs:
+            self._touch()
+        super().update(*args, **kwargs)
+
+    def __ior__(self, other: Any) -> _MetadataDict:
+        if other:
+            self._touch()
+        return super().__ior__(other)
+
+
 @dataclass(eq=False, repr=False, slots=True)
 class Node:
     """One step of an agent's run: ``text``, ``input`` variables and ``code``.
@@ -148,7 +208,20 @@ class Node:
         self.input = dict(self.input or {})
         self.code = self.code or PASS
         self.data = dict(self.data)
+        object.__setattr__(self, "metadata", _MetadataDict(self.metadata, node=self))
         self.producer = self.producer or (SELF if self.role == "assistant" else "user")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "metadata" and hasattr(self, "graph"):
+            wrapped = _MetadataDict(value, node=self)
+            if self.graph is not None:
+                self.graph._mark_metadata_dirty(self.id)
+            object.__setattr__(self, name, wrapped)
+            return
+        object.__setattr__(self, name, value)
+
+    def _set_metadata_clean(self, value: dict[str, Any]) -> None:
+        object.__setattr__(self, "metadata", _MetadataDict(value, node=self))
 
     def __repr__(self) -> str:
         return f"Node({self.role!r}, id={self.id!r}, state={self.state!r})"
@@ -208,9 +281,15 @@ class Node:
 
     def transcript(self, after: Node | None = None) -> list[Node]:
         """Its root's nodes up to and including this one, after ``after`` if given."""
-        own = self._graph()._chains[self.root_id]
-        start = own.index(after) + 1 if after is not None and after in own else 0
-        return own[start : own.index(self) + 1]
+        own = self._graph()._ensure_chain(self.root_id)
+        start = 0
+        if after is not None:
+            for idx, item in enumerate(own):
+                if item.id == after.id:
+                    start = idx + 1
+                    break
+        end = next(idx for idx, item in enumerate(own) if item.id == self.id)
+        return own[start : end + 1]
 
 
 def final_node(
@@ -250,18 +329,67 @@ class AgentRoot(Node):
 
     def nodes(self) -> list[Node]:
         """This root's nodes, in the order they were added."""
-        return list(self._graph()._chains[self.id])
+        return list(self._graph()._ensure_chain(self.id))
+
+    def slice(self, start: int = 0, stop: int | None = None) -> list[Node]:
+        """A slice ``[start:stop]`` of this root's nodes, reading only those lines if unloaded."""
+        return self._graph()._slice_chain(self.id, start, stop)
+
+    def tail(self, n: int = 10) -> list[Node]:
+        """The last ``n`` nodes of this root, without loading earlier nodes if unloaded."""
+        if n <= 0:
+            return []
+        count = self.node_count
+        return self.slice(max(0, count - n), count)
+
+    def iter_nodes(self, *, batch: int = 100) -> Iterator[Node]:
+        """Stream this root's nodes in batches without caching the whole chain in memory."""
+        if batch <= 0:
+            raise ValueError("batch must be positive")
+        g = self._graph()
+        if self.id in g._chains:
+            yield from g._chains[self.id]
+            return
+        count = self.node_count
+        for offset in range(0, count, batch):
+            yield from self.slice(offset, min(count, offset + batch))
+
+    @property
+    def node_count(self) -> int:
+        """Number of nodes in this root's chain (no disk load if unloaded)."""
+        g = self._graph()
+        if self.id in g._chains:
+            return len(g._chains[self.id])
+        return g._summaries[self.id].node_count
+
+    @property
+    def error_count(self) -> int:
+        """Number of error nodes in this root's chain (no disk load if unloaded)."""
+        g = self._graph()
+        if self.id in g._chains:
+            return sum(1 for node in g._chains[self.id] if node.error)
+        return g._summaries[self.id].error_count
 
     def last_turn(self) -> Node | None:
         """The node that ended its latest step: the last one with ``seen``."""
-        for node in reversed(self._graph()._chains[self.id]):
-            if node.ends_turn:
-                return node
-        return None
+        g = self._graph()
+        if self.id in g._chains:
+            for node in reversed(g._chains[self.id]):
+                if node.ends_turn:
+                    return node
+            return None
+        summary = g._summaries.get(self.id)
+        if summary is None or summary.last_turn_index is None:
+            return None
+        found = self.slice(summary.last_turn_index, summary.last_turn_index + 1)
+        return found[0] if found else None
 
     def status(self) -> str:
         """``"done"``, ``"idle"`` (waiting for news), or ``"running"``."""
-        own = self._graph()._chains[self.id]
+        g = self._graph()
+        if self.id not in g._chains:
+            return g._summaries[self.id].status
+        own = g._chains[self.id]
         if own[-1].state != DONE:
             return "running"
         turn = self.last_turn()

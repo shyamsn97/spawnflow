@@ -126,11 +126,13 @@ def launch(
         raise ValueError(f"task exceeds {max_task} characters")
     if agent is not None and not isinstance(agent, str):
         raise TypeError("agent= takes the name of one of the Flow's agents")
+    chosen = agent or child_agent(repl)
+    target = repl.flow.agents.get(chosen)
+    if target is not None and not target.launchable:
+        raise ValueError(f"agent {chosen!r} is not launchable")
     if workspace is not None and not (isinstance(workspace, str) and _plain(workspace)):
         workspace = resolve_agent(repl.graph, workspace)
-    return repl.flow.launch(
-        repl, task, agent=agent or child_agent(repl), name=name, workspace=workspace, **args
-    )
+    return repl.flow.launch(repl, task, agent=chosen, name=name, workspace=workspace, **args)
 
 
 def child_agent(repl: Repl) -> str:

@@ -31,7 +31,8 @@ def repl_tools(repl: Repl) -> dict[str, Any]:
     tools: dict[str, Any] = {"submit": submit_tool(repl)}
     if repl.can_launch():
         tools["launch_agent"] = launch_tool(repl)
-    tools["llm_query"] = llm_query_tool(repl)
+    if repl.agent.enable_llm_query:
+        tools["llm_query"] = llm_query_tool(repl)
     if getattr(flow.workspaces, "isolates_launches", False):
         tools["checkout"] = checkout_tool(repl)
     tools.update(

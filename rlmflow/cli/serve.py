@@ -138,7 +138,7 @@ class Serve:
                 woken.cancel()
         finally:
             stopping.cancel()
-            self.graph.save(self.graph_dir)
+            self.graph.save(self.graph_dir, rewrite=True)
             self.release_serve_file()
             await self.flow.aclose()
 

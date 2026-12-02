@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -414,6 +415,56 @@ class Flow:
         """Seconds since ``g``'s stream started."""
         return self._stream(g, required=True).elapsed()
 
+    def add_hook(self, g: Graph, hook: Any) -> None:
+        """Attach ``hook`` to ``g``'s live stream and run its ``start`` now.
+
+        For hooks that belong to something created mid-run, such as a
+        ``Budget(root=attempt)`` for a run launched after the stream opened.
+        From then on the hook sees every node, step and launch, like hooks
+        passed to ``stream``, and its ``end`` runs when the stream ends (or on
+        ``remove_hook``). Safe from any thread: off the stream's loop it waits
+        until the loop has started the hook. If ``start`` raises, the hook is
+        not attached and the error is raised here.
+        """
+        stream = self._stream(g, required=True)
+        _on_stream_loop(self, stream, lambda: self._add_hook(stream, hook))
+
+    def remove_hook(self, g: Graph, hook: Any) -> None:
+        """Detach ``hook`` from ``g``'s live stream and run its ``end`` now; safe from any thread.
+
+        Long-lived streams should remove per-run hooks once their run is done,
+        since every step asks every attached hook.
+        """
+        stream = self._stream(g, required=True)
+        _on_stream_loop(self, stream, lambda: self._remove_hook(stream, hook))
+
+    def has_hook(self, g: Graph, hook: Any) -> bool:
+        """Whether ``hook`` (this object, not an equal one) is attached to ``g``'s live stream."""
+        stream = self._stream(g)
+        return stream is not None and any(h is hook for h in stream.hooks)
+
+    def _add_hook(self, stream: Stream, hook: Any) -> None:
+        if any(h is hook for h in stream.hooks):
+            raise ValueError("hook is already attached to this stream")
+        stream.hooks.append(hook)
+        stream.started_hooks.append(hook)
+        if (start := getattr(hook, "start", None)) is not None:
+            try:
+                start(self, stream.g)
+            except BaseException:
+                _remove_identical(stream.hooks, hook)
+                _remove_identical(stream.started_hooks, hook)
+                raise
+        stream.wake()
+
+    def _remove_hook(self, stream: Stream, hook: Any) -> None:
+        if not _remove_identical(stream.hooks, hook):
+            raise ValueError("hook is not attached to this stream")
+        started = _remove_identical(stream.started_hooks, hook)
+        if started and (end := getattr(hook, "end", None)) is not None:
+            end(self, stream.g)
+        stream.wake()
+
     def call_later(self, g: Graph, delay: float, fn: Callable[[], Any]) -> None:
         """Run ``fn`` on ``g``'s stream after ``delay`` seconds; it may return an awaitable."""
         self._stream(g, required=True).call_later(delay, fn)
@@ -577,7 +628,7 @@ class Flow:
                         errors.append(error)
                         break
             finally:
-                for hook in reversed(stream.started_hooks):
+                for hook in reversed(list(stream.started_hooks)):
                     if (end := getattr(hook, "end", None)) is not None:
                         try:
                             end(self, stream.g)
@@ -595,7 +646,7 @@ class Flow:
                 await result
 
     async def _on_node(self, stream: Stream, node: Node) -> None:
-        for hook in stream.hooks:
+        for hook in list(stream.hooks):
             if (on_node := getattr(hook, "on_node", None)) is not None:
                 result = on_node(self, node)
                 if isawaitable(result):
@@ -603,7 +654,7 @@ class Flow:
 
     def _before_launch(self, stream: Stream, node: Node, task: str, agent: str) -> str | None:
         """The first hook's reason to refuse this launch, or ``None``."""
-        for hook in stream.hooks:
+        for hook in list(stream.hooks):
             ask = getattr(hook, "before_launch", None)
             if ask is not None and (refused := ask(self, node, task, agent)) is not None:
                 return refused
@@ -612,7 +663,7 @@ class Flow:
     async def _before_step(self, stream: Stream, run: AgentRoot) -> bool:
         """Ask the hooks about ``run``'s step; whether it should start."""
         notes: list[Node] = []
-        for hook in stream.hooks:
+        for hook in list(stream.hooks):
             ask = getattr(hook, "before_step", None)
             decision = ask(self, run) if ask is not None else None
             if isinstance(decision, Stop):
@@ -686,3 +737,49 @@ class Flow:
 
 
 __all__ = ["Flow", "Until"]
+
+
+def _remove_identical(items: list[Any], item: Any) -> bool:
+    """Remove ``item`` (by identity, not equality) from ``items``; whether it was there."""
+    for i, candidate in enumerate(items):
+        if candidate is item:
+            del items[i]
+            return True
+    return False
+
+
+def _on_stream_loop(flow: Flow, stream: Stream, fn: Callable[[], None]) -> None:
+    """Run ``fn`` on ``stream``'s event loop: now if already on it, else wait for the loop.
+
+    Raises ``RuntimeError`` if the stream has ended by the time the loop gets to it.
+    """
+    try:
+        on_loop = asyncio.get_running_loop() is stream.loop
+    except RuntimeError:
+        on_loop = False
+    if on_loop:
+        fn()
+        return
+    done: concurrent.futures.Future[None] = concurrent.futures.Future()
+
+    def run() -> None:
+        try:
+            if flow._streams.get(stream.g.id) is not stream:
+                raise RuntimeError(f"graph {stream.g.id} is not streaming on this Flow")
+            fn()
+        except BaseException as error:  # noqa: BLE001 - handed to the calling thread
+            done.set_exception(error)
+        else:
+            done.set_result(None)
+
+    try:
+        stream.loop.call_soon_threadsafe(run)
+    except RuntimeError as error:  # the loop is closed
+        raise RuntimeError(f"graph {stream.g.id} is not streaming on this Flow") from error
+    while True:
+        try:
+            done.result(timeout=0.5)
+            return
+        except concurrent.futures.TimeoutError:
+            if stream.loop.is_closed():
+                raise RuntimeError(f"graph {stream.g.id} is not streaming on this Flow") from None

@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from rlmflow import schema
 from rlmflow.graph.nodes import Node
+
+if TYPE_CHECKING:
+    from rlmflow.repl import Repl
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "plugin" / "skills"
 
@@ -149,8 +154,38 @@ def preview(value: Any, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+def _agents_section(node: Node, repl: Repl) -> str | None:
+    if not repl.can_launch():
+        return None
+    if repl.agent.cli:
+        from rlmflow.agents.agent import launchable
+
+        return launchable(repl)
+    return AGENTS_HELP
+
+
+#: The default system prompt sections, each ``(node, repl) -> str | None``.
+#: Import individual entries when overriding ``Agent.sections()``.
+BUILTINS: dict[str, Callable[[Node, Repl], str | None]] = {
+    "protocol": lambda node, repl: repl.agent.protocol,
+    "location": lambda node, repl: (
+        LOCATION.format(location=repl.location) if repl.agent.cli and repl.location else None
+    ),
+    "tools": lambda node, repl: repl.tool_docs(own_only=repl.agent.cli),
+    "agents": _agents_section,
+    "verify": lambda node, repl: VERIFY,
+    "state": lambda node, repl: STATE,
+    "orchestrate": lambda node, repl: skill("orchestrate") if repl.can_launch() else None,
+    "arguments": lambda node, repl: argument_manifest(node),
+    "schema": lambda node, repl: (
+        schema.contract(repl.agent.output_schema) if repl.agent.output_schema is not None else None
+    ),
+}
+
+
 __all__ = [
     "AGENTS_HELP",
+    "BUILTINS",
     "FINAL_TURN",
     "LOCATION",
     "PROTOCOL",

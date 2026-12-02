@@ -17,17 +17,12 @@ from typing import TYPE_CHECKING, Any
 
 from rlmflow import schema
 from rlmflow.agents.prompts import (
-    AGENTS_HELP,
+    BUILTINS,
     FINAL_TURN,
-    LOCATION,
     PROTOCOL,
     REPL_TOOL,
-    STATE,
     TRUNCATED,
     USE_RLMFLOW_REPL,
-    VERIFY,
-    argument_manifest,
-    skill,
 )
 from rlmflow.graph.config import DEFAULT_MAX_ITERS
 from rlmflow.graph.nodes import IMAGES_KEY, Node
@@ -81,6 +76,8 @@ class Agent:
         max_depth: int = 1,
         output_schema: Any = None,
         reasoning_effort: str | None = "auto",
+        launchable: bool = True,
+        enable_llm_query: bool = True,
     ) -> None:
         self.model = model
         self.system = system
@@ -89,6 +86,8 @@ class Agent:
         self.max_iters = max_iters
         self.description = description
         self.max_depth = max_depth
+        self.launchable = launchable
+        self.enable_llm_query = enable_llm_query
         self.output_schema = (
             schema.json_schema_for(output_schema) if output_schema is not None else None
         )
@@ -113,22 +112,7 @@ class Agent:
 
     def sections(self, node: Node, repl: Repl) -> dict[str, Section]:
         """The default system prompt, as named sections in order."""
-        output_schema = self.output_schema
-        return {
-            "protocol": self.protocol,
-            "location": LOCATION.format(location=repl.location)
-            if self.cli and repl.location
-            else None,
-            "tools": repl.tool_docs(own_only=self.cli),
-            "agents": (launchable(repl) if repl.can_launch() else None)
-            if self.cli
-            else AGENTS_HELP,
-            "verify": VERIFY,
-            "state": STATE,
-            "orchestrate": skill("orchestrate") if repl.can_launch() else None,
-            "arguments": argument_manifest(node),
-            "schema": schema.contract(output_schema) if output_schema is not None else None,
-        }
+        return {name: fn(node, repl) for name, fn in BUILTINS.items()}
 
     def system_prompt(self, node: Node, repl: Repl) -> str:
         """``system`` if set; otherwise ``sections()`` with ``prompt`` merged over them."""
@@ -222,8 +206,12 @@ def final_turn(node: Node, max_iters: int | None) -> bool:
 
 
 def launchable(repl: Repl) -> str:
-    """The Flow's agents, by name, as a run choosing one to launch sees them."""
-    agents = ", ".join(f"`{name}` ({agent.summary()})" for name, agent in repl.flow.agents.items())
+    """The Flow's launchable agents, by name, as a run choosing one to launch sees them."""
+    agents = ", ".join(
+        f"`{name}` ({agent.summary()})"
+        for name, agent in repl.flow.agents.items()
+        if agent.launchable
+    )
     return f"Agents: {agents}" if agents else ""
 
 

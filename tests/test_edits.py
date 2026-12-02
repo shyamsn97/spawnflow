@@ -608,12 +608,12 @@ def test_a_code_cut_off_mid_run_keeps_what_it_launched_through_save_and_load(tmp
 
 
 def test_load_refuses_a_dangling_edge(tmp_path):
+    import sqlite3
+
     d = delegation()
     run = d.g.save(tmp_path / "run")
-    document = json.loads((run / "graph.json").read_text())
-    [edge] = [e for e in document["edges"] if e["kind"] == RETURN]
-    edge["source"] = "node_missing"
-    (run / "graph.json").write_text(json.dumps(document))
+    with sqlite3.connect(run / "graph.db") as conn:
+        conn.execute("UPDATE edges SET source = 'node_missing' WHERE kind = ?", (RETURN,))
 
     with pytest.raises(GraphError, match="points at missing"):
         Graph.load(run)

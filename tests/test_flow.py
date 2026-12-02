@@ -163,6 +163,59 @@ def test_an_agent_subclass_replaces_the_whole_prompt():
     assert Agent(system="ALL OF IT").system_prompt(root, flow.repl(root)) == "ALL OF IT"
 
 
+def test_prompts_builtins_and_minimal_agent_ergonomics():
+    from rlmflow.agents import prompts
+
+    # Leaf agents (max_depth=0) do not get AGENTS_HELP
+    leaf_prompt = repl_prompt(ScriptedFlow(ScriptedLLM([])), "x", max_depth=0)
+    assert "AGENTS" not in leaf_prompt
+
+    # Subclass picks only the builtins it wants via prompts.BUILTINS
+    class Operator(Agent):
+        def sections(self, node, repl):
+            return {
+                "role": "You are an operator.",
+                "protocol": prompts.BUILTINS["protocol"],
+                "tools": prompts.BUILTINS["tools"],
+                "arguments": prompts.BUILTINS["arguments"],
+                "schema": prompts.BUILTINS["schema"],
+            }
+
+    g = Graph()
+    controller = g.start("control", agent="controller")
+    op_root = g.start("optimize", agent="operator", parent=controller, score=1)
+    flow = ScriptedFlow(
+        ScriptedLLM([]),
+        agents={
+            "controller": Agent(launchable=False, max_depth=1),
+            "operator": Operator(
+                max_depth=1, enable_llm_query=False, output_schema={"type": "object"}
+            ),
+        },
+    )
+    # Non-launchable controller at depth 0 does NOT consume operator's max_depth=1
+    op_repl = flow.repl(op_root)
+    assert op_repl.can_launch() is True
+    # Child under operator IS at effective depth 1 -> cannot launch further
+    child = g.start("sub", agent="operator", parent=op_root)
+    assert flow.repl(child).can_launch() is False
+
+    prompt = flow.agents["operator"].system_prompt(op_root, op_repl)
+    assert prompt.startswith("You are an operator.")
+    assert "submit(" in prompt and "launch_agent(" in prompt
+    assert "`score`" in prompt
+    assert "llm_query" not in prompt
+    assert "controller" not in prompt
+    assert "# Orchestrating agents" not in prompt
+    assert "Before submitting, check the answer" not in prompt
+
+    # Launching a launchable=False agent is refused
+    from rlmflow.tools.builtins import launch
+
+    with pytest.raises(ValueError, match="not launchable"):
+        launch(op_repl, "try", agent="controller")
+
+
 def test_prose_before_repl_action_remains_in_following_turn_context():
     llm = ScriptedLLM(
         [
@@ -237,9 +290,12 @@ def test_described_large_argument_survives_save_and_load(tmp_path):
     run = g.save(tmp_path / "described-input")
     loaded = Graph.load(run).agent_root(root.id)
 
+    import sqlite3
+
     assert loaded.input == {"task": "read", "document": document}
     assert loaded.arg_descriptions == {"document": "A large source document."}
-    assert len(list((run / "blobs").iterdir())) == 1
+    with sqlite3.connect(run / "graph.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 1
 
 
 def test_run_takes_an_agent_name():
@@ -671,28 +727,39 @@ def test_save_writes_a_run_directory(tmp_path):
     assert run_result(ScriptedFlow(llm), g, root) == "AB"
 
     run = g.save(tmp_path / "run")
-    saved = json.loads((run / "graph.json").read_text())
-    assert set(saved) == {"format", "id", "metadata", "nodes", "edges"}
-    assert saved["format"] == FORMAT_VERSION == 8
-    assert saved["id"] == g.id
-    assert [record["id"] for record in saved["nodes"]] == [node.id for node in g.nodes()]
-    assert [record["id"] for record in saved["edges"]] == [edge.id for edge in g.edges()]
-    root_record = saved["nodes"][0]
-    assert root_record["input"] == {"task": "split this up", "doc": "hi"}
-    assert root_record["run"]["agent"] == "default"
-    owned = [record["id"] for record in saved["nodes"] if record["owner"] == root.id]
-    assert owned == [node.id for node in root.nodes()]
+    import sqlite3
 
-    child = root.children()[0]
-    [turn] = [node for node in own(root) if calls.launched(node)]
-    assert {"kind": SPAWN, "source": turn.id, "target": child.id} in [
-        {key: edge[key] for key in ("kind", "source", "target")} for edge in saved["edges"]
-    ]
-    child_record = next(record for record in saved["nodes"] if record["id"] == child.id)
-    assert child_record["run"]["task"] == "do a"
-    assert child_record["run"]["agent"] == "default"
-    child_nodes = [record for record in saved["nodes"] if record["owner"] == child.id]
-    assert [record["id"] for record in child_nodes] == [node.id for node in child.nodes()]
+    with sqlite3.connect(run / "graph.db") as conn:
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        assert int(meta["format"]) == FORMAT_VERSION == 9
+        assert meta["id"] == g.id
+        edge_rows = conn.execute(
+            "SELECT id, kind, source, target FROM edges ORDER BY seq"
+        ).fetchall()
+        assert [row[0] for row in edge_rows] == [edge.id for edge in g.edges()]
+
+        root_nodes = [
+            json.loads(r)
+            for (r,) in conn.execute(
+                "SELECT record FROM nodes WHERE root_id = ? ORDER BY idx", (root.id,)
+            ).fetchall()
+        ]
+        assert root_nodes[0]["input"] == {"task": "split this up", "doc": "hi"}
+        assert root_nodes[0]["run"]["agent"] == "default"
+        assert [record["id"] for record in root_nodes] == [node.id for node in root.nodes()]
+
+        child = root.children()[0]
+        [turn] = [node for node in own(root) if calls.launched(node)]
+        assert (SPAWN, turn.id, child.id) in [(k, s, t) for _, k, s, t in edge_rows]
+        child_nodes = [
+            json.loads(r)
+            for (r,) in conn.execute(
+                "SELECT record FROM nodes WHERE root_id = ? ORDER BY idx", (child.id,)
+            ).fetchall()
+        ]
+        assert child_nodes[0]["run"]["task"] == "do a"
+        assert child_nodes[0]["run"]["agent"] == "default"
+        assert [record["id"] for record in child_nodes] == [node.id for node in child.nodes()]
 
 
 def test_run_records_seq_and_timing():
@@ -948,7 +1015,7 @@ def test_save_load_roundtrip(tmp_path):
     [child] = loaded_root.children()
     assert child.path() == "root.default-0"
     assert child.final_result() == "A"
-    assert loaded.save(tmp_path / "again") and (tmp_path / "again" / "graph.json").is_file()
+    assert loaded.save(tmp_path / "again") and (tmp_path / "again" / "graph.db").is_file()
 
 
 def paused_run(tmp_path, name="run"):
