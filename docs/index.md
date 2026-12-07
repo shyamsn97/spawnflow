@@ -1,31 +1,26 @@
-# rlmflow docs
+# spawnflow docs
 
 ## Start here
 
-- [Usage](usage.md): run a task, agents, models, tools, runtimes, streaming, forks, Claude Code and pi, the CLI.
-- [Agents](agents.md): what an agent does in a run: its REPL tools, launching and waiting, messages, Claude Code sessions, forks.
-- [Command line](cli.md): every `rlmflow` command and flag, and how settings resolve.
+- [Usage](usage.md): `Graph`, `AgentProfile`, `Flow`, host tools (`llm_query`), streaming, forking, and Docker runners.
+- [Agents](agents.md): the 2-state lifecycle (`RUNNING ↔ IDLE`), bash execution, `spawnflow` CLI commands, and coordination patterns.
+- [Command line](cli.md): every `rlm` command available inside an agent's bash shell.
 
 ## Guides
 
-- [Runtimes](runtimes.md): where agent code runs: Local, subprocess, Docker, Modal, or your own.
-- [Security](security.md): the trust model, Docker isolation, caps, proxied tools.
-- [Streaming and turns](streaming.md): `stream(..., until=...)`, steps, boundaries, cancellation.
-- [Control](control.md): limits, multi-turn runs, save and resume, forks, custom tools.
-- [Node injection](injections.md): add messages and edits between streaming calls and continue the run.
-- [Observability](observability.md): querying the graph, consumers, reading a saved run.
-- [The graph](node_model.md): nodes, agents, edges, editing, and the saved format.
-- [Prompt customization](prompt_customization.md): each harness's prompt sections, and overriding them on an `Agent` or in a harness subclass.
-- [Skills](skills.md): `SKILL.md` files in prompts.
+- [Streaming & Hooks](streaming.md): `flow.stream(g, until=...)`, active hooks (`Budget`, `MaxDepth`, `WatchWake`, `CadenceWake`), and live steering.
+- [Control](control.md): budgets, depth/width limits, timers, forking, and custom host tools.
+- [Graph & Storage](node_model.md): `Graph`, `Agent`, `Snapshot`, `Event`, `Usage`, and the content-addressed `ObjectStore`.
+- [Observability](observability.md): read-only consumers (`LiveTree`, `TraceLogger`), event replay, and readonly graph inspection.
+- [Runners & Sandboxing](runtimes.md): `LocalBashRunner`, `DockerBashRunner`, and implementing custom `BashRunner`s.
+- [Security](security.md): trust model, Docker isolation, and host tool boundaries.
+- [Prompt Customization](prompt_customization.md): configuring `AgentProfile(system=...)` and `DEFAULT_PROMPT`.
+- [Injections & Context Editing](injections.md): `agent.inject()`, `drop()`, `replace()`, and `strip_reasoning()`.
+- [Skills](skills.md): loading `SKILL.md` files into agent profiles.
 
-## Examples and context
+## Examples & Internals
 
-- [Shepherd walkthrough](shepherd.md): a meta-agent rewinds a failed run and forks recovery plans.
-- [Needle](https://github.com/shyamsn97/rlmflow/tree/main/examples/needle) and [Boids coding](https://github.com/shyamsn97/rlmflow/tree/main/examples/coding): long-context search and a multi-file coding run.
-- [Example results](example_results.md): real runs of the examples, with tables, figures and caveats.
-- [Positioning](positioning.md): rlmflow next to other agent frameworks.
-- [Blog post](https://shyamsn97.github.io/blog/rlmflow/).
-
-## How it's built
-
-- [Internals](internals.md): the Flow, replay, forks and persistence.
+- [Shepherd walkthrough](shepherd.md): zero-copy `fork(at=sha)` branching on Sokoban with zero context replay.
+- [Example results](example_results.md): verified v2 runs across needle, peers, review, board, boids, shepherd, and OOLONG.
+- [Positioning](positioning.md): how spawnflow compares to other agent frameworks.
+- [Internals](internals.md): the scheduler, bridge, event loop, and disk layout.

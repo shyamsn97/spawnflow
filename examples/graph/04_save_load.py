@@ -1,49 +1,26 @@
-"""Saving and loading a graph."""
+"""Graph tour 04: `Graph.open(..., readonly=True)` and mutable `tag()` (offline)."""
 
 from __future__ import annotations
 
-import argparse
-import importlib.util
-import shutil
+import tempfile
 from pathlib import Path
 
 from rlmflow import Graph
 
 
-def build_graph():
-    spec = importlib.util.spec_from_file_location(
-        "graph_01_query", Path(__file__).with_name("01_query.py")
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError("could not load 01_query.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.build_graph()
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--out-dir",
-        default=str(Path(__file__).resolve().parents[1] / "_runs" / "graph-save-load"),
-    )
-    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        run_dir = Path(tmp) / "pop"
+        g = Graph.open(run_dir)
+        r = g.spawn("Evaluate v003", name="eval_v003", meta={"base": "v003"})
+        r.tag(score=0.84, outcome="accepted")
 
-    out_dir = Path(args.out_dir).resolve()
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-
-    g, root = build_graph()
-    run_dir = g.save(out_dir / "run")
-    loaded = Graph.load(run_dir)
-
-    def ids(graph: Graph) -> list[str]:
-        return [item.id for item in [*graph.nodes(), *graph.edges()]]
-
-    print(f"saved: {run_dir}")
-    print("agents:", [agent.path() for agent in loaded.agent_roots()])
-    print("result:", loaded.agent_root(root.id).final_result())
-    print("roundtrip:", ids(loaded) == ids(g))
+        ro = Graph.open(run_dir, readonly=True)
+        print("Read-only meta:", ro.run("eval_v003").meta)
+        try:
+            ro.run("eval_v003").tag(should_fail=True)
+        except PermissionError as exc:
+            print("Read-only guard worked:", exc)
 
 
 if __name__ == "__main__":

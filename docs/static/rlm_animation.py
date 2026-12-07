@@ -1,4 +1,4 @@
-"""rlmflow hero animation: a recursive run growing as a graph.
+"""spawnflow hero animation: a recursive run growing as a graph.
 
 Run from the repo root.
 
@@ -371,7 +371,7 @@ def center_head(text, *, buff=0.62):
 class RecursiveFlowHero(Scene):
     def construct(self):
         self.camera.background_color = BG
-        brand = Text("rlmflow", font=CODE_FONT, font_size=26, color=WHITE_C).to_corner(
+        brand = Text("spawnflow", font=CODE_FONT, font_size=26, color=WHITE_C).to_corner(
             UP + LEFT, buff=0.30
         )
         self.add(brand)

@@ -1,94 +1,24 @@
-# Runtimes
+# Runners & Sandboxing
 
-A `Runtime` owns lightweight Python worker processes, agent placement, and cleanup. Every shipped backend uses the same worker and typed JSON-line protocol; only provisioning differs.
+Agent `bash` commands are executed by a `BashRunner` passed to `Flow(..., runner=...)`.
 
-The core installation needs `cloudpickle` for value transfer. `ModalRuntime` additionally requires `rlmflow[modal]`.
+## `LocalBashRunner` (default)
 
-## Shipped runtimes
+Runs bash commands as local subprocesses in each agent's `workdir`, with `SPAWNFLOW_URL` and `SPAWNFLOW_AGENT_ID` set and `rlm` on `PATH`. Fast and zero-overhead for trusted local workloads.
 
-- `LocalRuntime(working_directory=..., python=..., env=...)` — a worker subprocess, in the current Python environment unless `python` and `env` choose another. This is the default.
-- `DockerRuntime(image, ...)` — a worker attached through `docker run -i`.
-- `ModalRuntime(...)` — a worker attached through Modal Sandbox stdin/stdout.
+## `DockerBashRunner`
 
-Agent Python always crosses a process boundary. This provides fault and state isolation, but local subprocesses are not security sandboxes.
-
-## Isolated agents
-
-Each agent gets its own worker process and Python namespace. User code can use ordinary top-level `await` and `asyncio.gather(...)`.
-
-`Runtime.location` says where the REPL runs when that isn't this machine: `DockerRuntime` and `ModalRuntime` describe the container or sandbox and its working directory. Claude Code and pi sessions run their own tools on your machine, so their prompt includes that line and tells them to reach the REPL's files through `rlmflow repl`.
-
-A worker outlives the agent that answered in it: finishing does not close a REPL. A fan-out holds one worker per child until you close them. Close one with `flow.runtime.close_repl(agent)`, all of them with `flow.runtime.close_repls()`, or everything the Flow owns with `await flow.aclose()` — see [Control](control.md#cleanup).
-
-## Working directory and tools
+Runs each bash command inside a Docker container with the agent's `workdir` mounted and the `rlm` client binary mounted read-only (`/spawnflow/bin:ro`), bridging back to the host via `host.docker.internal`:
 
 ```python
-flow = rlmflow.Flow(
-    runtime=rlmflow.LocalRuntime(working_directory="./project"),
-    tools=rlmflow.FILE_TOOLS,
+from spawnflow import AgentProfile, DockerBashRunner, Flow
+
+flow = Flow(
+    profiles={"worker": AgentProfile(model="gpt-5.4-mini")},
+    runner=DockerBashRunner("python:3.12-slim"),
 )
 ```
 
-The working directory belongs to the worker.
+## Custom `BashRunner`
 
-Tools execute on the host through the worker's private protocol stream unless marked `@tool(where="repl")`. Their arguments travel from worker to host as JSON data only. `where="repl"` tools and other values are copied in the trusted host-to-worker direction with `cloudpickle`.
-
-## Host and worker state
-
-Agent code runs in a worker process, so the host and the agent share no heap. Three rules follow, and a tool that ignores them either fails at injection with a pickling error or quietly updates a copy:
-
-- Tools run on the host by default, so they can mutate host state, drive the graph, or close over something unpicklable such as `Flow` or a client. A pure function that should run inside the worker (next to the agent's files, or in its sandbox) is marked `@tool(where="repl")` and copied in by value.
-- State the host reads back travels through `ENV`, which is per-agent and round-trips with every execution: whatever agent code writes there is readable afterwards in `flow.repl(run).env`, and what the host writes there reaches the agent's next code. `ENV` values must be JSON-compatible.
-- `flow.repl(run).get(name)` reads JSON-compatible worker state. Custom class instances and other executable Python objects never deserialize on the host; publish the plain fields the host needs through `ENV` or another variable.
-
-`examples/shepherd` follows all three: its recovery tools are proxies, the game publishes each reading and its frame trace to `ENV`, and the game object itself never leaves the worker.
-
-## Stdio and protocol safety
-
-Before user code starts, the worker duplicates stdin and stdout for its private protocol and makes those descriptors non-inheritable. User stdin is redirected to `/dev/null`; native writes and subprocess output are redirected to stderr. Normal Python output is captured per execution. User code therefore cannot read or corrupt protocol frames.
-
-## Timeouts
-
-User execution is unbounded by default, allowing agent code to wait for long-running subagents and tools. Pass `execution_timeout=<seconds>` to cap one execution:
-
-```python
-runtime = rlmflow.LocalRuntime(execution_timeout=3600)
-```
-
-A timeout terminates the entire worker because Python cannot safely kill an arbitrary running thread. `repl_timeout` only bounds startup and control requests; it does not limit user code.
-
-## Restore behavior
-
-Saved graphs remain the durable state; a worker's namespace is not saved. When a Flow is about to run code for an agent whose REPL it doesn't hold (a loaded run, a fork, an edit that cut its nodes), it opens a fresh worker and runs the agent's nodes again, with saved tool calls returning their results. This happens automatically before the agent next runs; `await flow.repl(agent).catch_up()` does it explicitly for one agent.
-
-## Docker
-
-```bash
-docker build -t rlmflow:local .
-```
-
-```python
-runtime = rlmflow.DockerRuntime(
-    "rlmflow:local",
-    mounts={"./project": "/workspace"},
-    workdir="/workspace",
-)
-```
-
-The protocol uses stdin/stdout, so no ports or container-to-host network route are required. The default profile has no network, one CPU, 512 MiB of memory, non-root execution, a read-only root filesystem, dropped capabilities, `no-new-privileges`, and process and `/tmp` limits.
-
-## Modal
-
-```bash
-pip install rlmflow[modal]
-```
-
-```python
-runtime = rlmflow.ModalRuntime(remote_workdir="/workspace")
-```
-
-Modal uses the same worker protocol over Sandbox stdin/stdout; no tunnel or sandbox-side bridge is involved.
-
-## Custom provisioning
-
-A custom backend only needs a `ReplConnection` with `start`, `send`, `recv`, and `close`, then wraps it in `WorkerSession` and `WorkerRepl`. Execution, host-tool RPC, serialization, tenant routing, and sharing semantics stay common across backends.
+Any object implementing `async def run(self, workdir, command, *, env, timeout, bin_dir) -> tuple[str, int]` can be passed as `runner=...` (for example, to execute commands in Modal, Fly, or remote SSH sandboxes).

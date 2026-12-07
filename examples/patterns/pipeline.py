@@ -1,68 +1,57 @@
-"""Pipeline: a planner, a coder and a reviewer, each starting from the results before it.
-
-    python examples/patterns/pipeline.py --model gpt-6.1-terra
-
-A root runs the stages in order: it awaits each agent and passes its result to the
-next one as an argument, where it lands as a REPL variable. The run is saved under
-``examples/_runs/patterns/pipeline``.
-"""
+"""Pipeline pattern: sequential stages passing workspace artifacts through `Graph`."""
 
 from __future__ import annotations
 
-import argparse
 import asyncio
-import sys
 from pathlib import Path
 
-from rlmflow import Agent, Flow, Graph
-
-examples_dir = next(p for p in Path(__file__).resolve().parents if p.name == "examples")
-if str(examples_dir) not in sys.path:
-    sys.path.insert(0, str(examples_dir))
-
-from common import add_model_args, example_run_dir, print_run  # noqa: E402
-
-TASK = """Run a three-stage pipeline for a Python function that parses durations like '1h30m'.
-Each stage is one agent: await it, then pass its result to the next as an argument.
-
-    spec = await launch_agent("Write a short spec for the function.", agent="planner")
-    code = await launch_agent(
-        "Implement `spec` as a Python function, test it in your REPL, and submit its source.",
-        agent="coder",
-        spec=spec,
-    )
-    review = await launch_agent(
-        "Review `code` against `spec` and list any bugs.",
-        agent="reviewer",
-        spec=spec,
-        code=code,
-    )
-
-Check that each stage returned something before starting the next, then submit the review."""
+from rlmflow import Agent, Budget, Flow, Graph
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    add_model_args(parser)
-    args = parser.parse_args()
-
+async def run_pipeline(topic: str, *, out_dir: Path, model: str = "gpt-5") -> Graph:
+    g = Graph.open(out_dir)
+    wd = out_dir / "workspace"
     flow = Flow(
-        agents={
-            "default": Agent(model=args.model, max_depth=1),
-            "planner": Agent(model=args.model, max_depth=0),
-            "coder": Agent(model=args.model, max_depth=0),
-            "reviewer": Agent(model=args.model, max_depth=0),
-        }
+        {
+            "researcher": Agent(model=model, max_depth=0),
+            "writer": Agent(model=model, max_depth=0),
+            "editor": Agent(model=model, max_depth=0),
+        },
+        concurrency=1,
     )
-    g = Graph()
-    root = g.start(TASK, name="pipeline")
-    out_dir = example_run_dir("patterns") / "pipeline"
-    try:
-        asyncio.run(print_run(flow, g, out_dir, width=20))
-    finally:
-        flow.runtime.close()
-    print(f"\n{root.final_result()}\n\nsaved {out_dir}")
+
+    s1 = g.spawn(
+        f"Research `{topic}` and write concise bullet notes to `notes.md`.",
+        name="research",
+        agent="researcher",
+        workdir=wd,
+    )
+    flow.add_budget(Budget(root=s1, seconds=180))
+    await flow.run(g)
+
+    s2 = g.spawn(
+        "Read `notes.md` and write a crisp draft to `draft.md`.",
+        name="draft",
+        agent="writer",
+        workdir=wd,
+    )
+    flow.add_budget(Budget(root=s2, seconds=180))
+    await flow.run(g)
+
+    s3 = g.spawn(
+        "Read `draft.md`, tighten the prose, and write the final version to `final.md`.",
+        name="edit",
+        agent="editor",
+        workdir=wd,
+    )
+    flow.add_budget(Budget(root=s3, seconds=180))
+    await flow.run(g)
+
+    print(g.format_tree())
+    return g
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(
+        run_pipeline("content-addressed object stores", out_dir=Path("examples/_runs/pipeline"))
+    )

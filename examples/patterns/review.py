@@ -1,44 +1,51 @@
-"""Review loop: a root critiques a finished writer twice, reopening it to revise each time.
+"""Review loop: a root critiques an IDLE writer twice, waking it with `spawnflow send`.
 
-    python examples/patterns/review.py --model gpt-6.1-terra
-
-The run is saved under ``examples/_runs/patterns/review``.
+Run:
+    uv run python examples/patterns/review.py
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
-import sys
+import shutil
 from pathlib import Path
 
-from rlmflow import Agent, Flow, Graph
+from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
-examples_dir = next(p for p in Path(__file__).resolve().parents if p.name == "examples")
-if str(examples_dir) not in sys.path:
-    sys.path.insert(0, str(examples_dir))
-
-from common import add_model_args, example_run_dir, print_run  # noqa: E402
-
-TASK = """Launch a writer agent to write a four-line poem about a lighthouse, and await it.
-Then review the poem. Send the writer your critique with `await writer.send(...)`,
-which reopens it and returns its revision. Do this twice, then submit the final poem."""
+TASK = """\
+1. Launch a writer agent:
+   `spawnflow spawn --profile writer --name writer "Write a four-line poem about a lighthouse to poem.txt, then run spawnflow idle."`
+2. Run `spawnflow idle` to sleep until the writer finishes.
+3. Read `poem.txt`, then send the writer a concrete critique using `spawnflow send writer "<critique>"`
+   (which wakes the writer to revise `poem.txt`), then run `spawnflow idle` until it finishes.
+4. Do this critique-and-revise cycle TWICE, then run `spawnflow put poem/final "$(cat poem.txt)"` and `spawnflow idle`."""
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    add_model_args(parser)
-    args = parser.parse_args()
+    p = argparse.ArgumentParser(description="Review loop: root critiques and wakes writer twice")
+    p.add_argument("--model", default="gpt-5.4-mini")
+    p.add_argument("--out-dir", default="examples/_runs/patterns/review")
+    args = p.parse_args()
 
-    flow = Flow(agents={"default": Agent(model=args.model)})
-    g = Graph()
-    root = g.start(TASK)
-    out_dir = example_run_dir("patterns") / "review"
-    try:
-        asyncio.run(print_run(flow, g, out_dir, width=12))
-    finally:
-        flow.runtime.close()
-    print(f"\n{root.final_result()}\n\nsaved {out_dir}")
+    out = Path(args.out_dir).resolve()
+    if out.exists():
+        shutil.rmtree(out)
+
+    g = Graph.open(out)
+    wd = out / "workspace"
+    g.spawn("reviewer", TASK, name="reviewer", workdir=wd)
+    flow = Flow(
+        profiles={
+            "reviewer": AgentProfile(model=args.model),
+            "writer": AgentProfile(model=args.model),
+        },
+        hooks=[MaxDepth(1), Budget(seconds=120, turns=20)],
+        concurrency=2,
+    )
+    flow.run(g)
+    poem = g.get("poem/final") or ((wd / "poem.txt").read_text() if (wd / "poem.txt").exists() else "")
+    print(f"\nFinal poem:\n{poem}\n")
+    print(g.format_tree())
 
 
 if __name__ == "__main__":

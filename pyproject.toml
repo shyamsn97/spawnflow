@@ -3,16 +3,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "rlmflow"
-version = "0.8.0"
-description = "Build recursive agents as inspectable execution graphs."
+name = "spawnflow"
+version = "0.1.0"
+description = "Bash-native graph runtime for self-replicating coding agents."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [
     { name = "Shyam Sudhakaran", email = "shyamsnair@protonmail.com" },
 ]
-keywords = ["llm", "agent", "recursive", "graph", "repl"]
+keywords = ["llm", "agent", "recursive", "graph", "bash", "multi-agent", "spawn"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -23,29 +23,14 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
-dependencies = [
-    "cloudpickle>=3.0",
-    "fire>=0.6",
-    "jsonschema>=4.0",
-    "pydantic>=2.0",
-    "tenacity>=8.0",
-]
+dependencies = []
 
 [project.scripts]
-rlmflow = "rlmflow.cli:main"
+spawnflow = "spawnflow.client:main"
 
 [project.optional-dependencies]
 openai = ["openai>=3.0"]
 anthropic = ["anthropic>=1.0"]
-mcp = ["mcp"]
-claude = ["claude-agent-sdk>=0.2"]
-modal = ["modal"]
-# The browser viewer. The figure, the timeline, the HTML stepper, and replay need
-# nothing; this is only for `open_viewer` / `rlmflow view --browser`.
-viewer = ["gradio>=4.44", "rich>=13.0"]
-# Rasterising those figures into PNG frames or a GIF.
-image = ["cairosvg>=2.7", "pillow>=10.0", "websocket-client>=1.8"]
-# Datasets for benchmarks/table (OOLONG) and examples/autoresearch.
 bench = ["datasets>=2.19"]
 docs = [
     "mdformat>=0.7",
@@ -57,50 +42,32 @@ docs = [
     "mkdocstrings[python]>=0.26",
 ]
 all = [
-    "claude-agent-sdk>=0.2",
     "openai>=3.0",
     "anthropic>=1.0",
-    "mcp",
-    "modal",
-    "rich>=13.0",
-    "gradio>=4.44",
-    "cairosvg>=2.7",
-    "pillow>=10.0",
-    "websocket-client>=1.8",
     "datasets>=2.19",
-    "mdformat>=0.7",
-    "mdformat-gfm>=0.3",
-    "mkdocs>=1.6",
-    "mkdocs-jupyter>=0.25",
-    "mkdocs-literate-nav>=0.6",
-    "mkdocs-material>=9.5",
-    "mkdocstrings[python]>=0.26",
 ]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=5.0",
     "pytest-timeout>=2.0",
     "ruff>=0.4",
-    "rich>=13.0",
-    # Tests that drive the claude_code harness and the `rlmflow serve` e2e runs import these.
     "openai>=3.0",
-    "claude-agent-sdk>=0.2",
 ]
 
 [project.urls]
-Homepage = "https://github.com/shyamsn97/rlmflow"
-Repository = "https://github.com/shyamsn97/rlmflow"
-Issues = "https://github.com/shyamsn97/rlmflow/issues"
+Homepage = "https://github.com/shyamsn97/spawnflow"
+Repository = "https://github.com/shyamsn97/spawnflow"
+Issues = "https://github.com/shyamsn97/spawnflow/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["rlmflow"]
+packages = ["spawnflow"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
 addopts = "-q --strict-markers"
 markers = [
-    "live: runs the real claude CLI and model APIs; skipped unless RLMFLOW_LIVE=1",
+    "live: runs the real claude CLI and model APIs; skipped unless SPAWNFLOW_LIVE=1",
 ]
 # ``pytest-timeout`` is listed in the ``dev`` optional dependencies. If a test
 # ever hangs (REPL stdio deadlock, runaway proxy loop), this caps the damage
@@ -109,7 +76,7 @@ timeout = 30
 timeout_method = "thread"
 
 [tool.coverage.run]
-source = ["rlmflow"]
+source = ["spawnflow"]
 omit = ["*/tests/*", "*/__pycache__/*"]
 
 [tool.coverage.report]

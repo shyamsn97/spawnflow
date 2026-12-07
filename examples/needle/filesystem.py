@@ -1,58 +1,34 @@
-"""Needle in a haystack across many files, on any harness.
+"""Needle in a haystack across many files: root splits into batches for parallel `searcher`s.
 
-Generates files of random words; one line in one file holds a magic number. The
-root splits the files into batches and gives each to a ``searcher`` agent. The
-root and the searchers can each be rlmflow's REPL loop, a Claude Code session,
-or a pi session; ``--all`` runs every combination your machine can run and
-prints a table.
-
-Usage:
-    python examples/needle/filesystem.py                              # repl root, repl workers
-    python examples/needle/filesystem.py --root claude_code
-    python examples/needle/filesystem.py --root repl --workers claude_code
-    python examples/needle/filesystem.py --root pi --workers pi --pi-provider anthropic
-    python examples/needle/filesystem.py --all --num-files 60
-    python examples/needle/filesystem.py --docker-image rlmflow:local
+Run:
+    uv run python examples/needle/filesystem.py
+    uv run python examples/needle/filesystem.py --num-files 100 --seed 7
 """
 
 from __future__ import annotations
 
 import argparse
-import asyncio
-import importlib.util
-import os
 import random
 import shutil
 import string
-import sys
-import tempfile
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
-from rlmflow import Agent, Checkpoint, ClaudeCode, DockerRuntime, Flow, Graph, LocalRuntime, Pi
-from rlmflow.tools.files import (
-    append_file,
-    edit_file,
-    line_count,
-    ls,
-    read_file,
-    read_lines,
-    write_file,
-)
-from rlmflow.view import LiveTree
+from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
-NEEDLE_FILE_TOOLS = [read_file, write_file, append_file, edit_file, ls, read_lines, line_count]
-HARNESSES = ("repl", "claude_code", "pi")
-RUNS = Path(__file__).resolve().parents[1] / "_runs" / "needle-filesystem"
 TASK = (
-    "There are {n} text files in haystack/. Exactly one line in one file matches "
-    "`The magic number is <number>`. Find and return the number. Split the files "
-    "into batches and give each batch to a `searcher` agent; run them in parallel."
+    "There are {n} text files (`file_0000.txt` .. `file_{last:04d}.txt`) in `{haystack_dir}`. "
+    "Exactly one line in one file matches `The magic number is <number>`.\n"
+    "1. Split the filenames into batches and spawn parallel `searcher` agents using:\n"
+    '   `spawnflow spawn --profile searcher --key batch_N --name batch_N "Search file_0000.txt..file_0009.txt '
+    'in {haystack_dir} for `The magic number is <number>`. If found, run `spawnflow put answer/found <7-digit-number>`, then `spawnflow idle`."`\n'
+    "2. After spawning all batches, run `spawnflow idle` to sleep at 0 tokens while searchers run.\n"
+    "3. When woken, check `spawnflow list answer/` and `spawnflow get answer/found`. Once you have verified the "
+    "7-digit number, run `spawnflow put answer/final <number>` and `spawnflow idle`."
 )
 
 
-def generate_haystack(directory: Path, num_files: int = 500, lines_per_file: int = 200) -> str:
+def generate_haystack(directory: Path, num_files: int = 100, lines_per_file: int = 200) -> str:
     words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
     answer = "".join(random.choices(string.digits, k=7))
     needle_file = random.randint(0, num_files - 1)
@@ -66,165 +42,57 @@ def generate_haystack(directory: Path, num_files: int = 500, lines_per_file: int
             else:
                 n = random.randint(3, 8)
                 lines.append(" ".join(random.choice(words) for _ in range(n)))
-        (directory / f"file_{i:04d}.txt").write_text("\n".join(lines))
+        (directory / f"file_{i:04d}.txt").write_text("\n".join(lines), encoding="utf-8")
 
-    print(f"Needle in file_{needle_file:04d}.txt line {needle_line}")
+    print(f"Needle in file_{needle_file:04d}.txt line {needle_line} (answer={answer})")
     return answer
 
 
-@dataclass
-class Outcome:
-    root: str
-    workers: str
-    correct: bool
-    result: object
-    seconds: float
-    agents: int
-    saved: Path
-
-
-def missing(harness: str, args: argparse.Namespace) -> str | None:
-    """Why this machine can't run ``harness``, or ``None``."""
-    if (
-        harness == "repl"
-        and not os.environ.get("OPENAI_API_KEY")
-        and not args.model.startswith("claude")
-    ):
-        return "OPENAI_API_KEY is not set"
-    if harness == "claude_code" and importlib.util.find_spec("claude_agent_sdk") is None:
-        return "pip install 'rlmflow[claude]'"
-    if harness == "pi" and shutil.which(args.pi_command) is None:
-        return f"`{args.pi_command}` is not on PATH (npm i -g @mariozechner/pi-coding-agent)"
-    return None
-
-
-def make_agent(harness: str, args: argparse.Namespace, model: str, **fields) -> Agent:
-    """An agent on ``harness``, with the model and options that harness takes."""
-    if harness == "claude_code":
-        return ClaudeCode(args.claude_model, **fields)
-    if harness == "pi":
-        provider = ["--provider", args.pi_provider] if args.pi_provider else []
-        return Pi(args.pi_model, command=args.pi_command, args=provider, **fields)
-    return Agent(model, **fields)
-
-
-def run_one(root_harness: str, worker_harness: str, args: argparse.Namespace) -> Outcome:
-    saved = Path(args.out_dir) / f"{root_harness}-{worker_harness}"
-    with tempfile.TemporaryDirectory() as tmp:
-        workdir = Path(tmp)
-        (workdir / "haystack").mkdir()
-        random.seed(args.seed)
-        answer = generate_haystack(workdir / "haystack", num_files=args.num_files)
-
-        searcher = make_agent(
-            worker_harness,
-            args,
-            args.worker_model,
-            description="searches one batch of files and returns the magic number, or None",
-            max_depth=0,
-            max_iters=args.max_iters,
-            reasoning_effort=args.worker_effort,
-        )
-        lead = make_agent(
-            root_harness,
-            args,
-            args.model,
-            max_depth=1,
-            max_iters=args.max_iters,
-            reasoning_effort=args.effort,
-        )
-        flow = Flow(
-            agents={root_harness: lead, "searcher": searcher},
-            runtime=DockerRuntime(args.docker_image, working_directory=workdir)
-            if args.docker_image
-            else LocalRuntime(working_directory=workdir),
-            tools=NEEDLE_FILE_TOOLS,
-        )
-        g = Graph()
-        root = g.start(TASK.format(n=args.num_files), agent=root_harness)
-        consumers = [Checkpoint(saved)]
-        if not args.no_viz:
-            consumers.append(
-                LiveTree(title=f"needle: {root_harness} root, {worker_harness} workers")
-            )
-
-        async def drive() -> None:
-            try:
-                await flow.arun(g, hooks=consumers)
-            finally:
-                await flow.aclose()
-
-        started = time.monotonic()
-        asyncio.run(drive())
-        result = root.final_result()
-        return Outcome(
-            root_harness,
-            worker_harness,
-            answer in str(result),
-            result,
-            time.monotonic() - started,
-            len(g.agent_roots()),
-            saved,
-        )
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--root", choices=HARNESSES, default="repl", help="the root agent's harness"
-    )
-    parser.add_argument(
-        "--workers", choices=HARNESSES, default="repl", help="the searchers' harness"
-    )
-    parser.add_argument(
-        "--all", action="store_true", help="every root x workers combination that can run here"
-    )
-    parser.add_argument("--num-files", type=int, default=100)
-    parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--max-iters", type=int, default=15)
-    parser.add_argument(
-        "--model", default="gpt-6.1-terra", help="a repl root's model (the Flow's default)"
-    )
-    parser.add_argument("--worker-model", default="gpt-6-luna", help="repl searchers' model")
-    parser.add_argument("--effort", default="low", help="repl root's reasoning effort")
-    parser.add_argument("--worker-effort", default="low", help="repl searchers' reasoning effort")
-    parser.add_argument(
-        "--claude-model",
-        default=None,
-        help="Claude Code's model; default: your Claude setting",
-    )
-    parser.add_argument("--pi-model", default=None, help="pi's --model; default: pi's own")
-    parser.add_argument("--pi-provider", default=None, help="pi's --provider")
-    parser.add_argument("--pi-command", default="pi")
-    parser.add_argument(
-        "--docker-image", default=None, help="run every REPL in this image, e.g. rlmflow:local"
-    )
-    parser.add_argument("--no-viz", action="store_true", help="no live agent tree")
-    parser.add_argument(
-        "--out-dir", default=str(RUNS), help="each run is saved in <out-dir>/<root>-<workers>/"
-    )
-    args = parser.parse_args()
+    p = argparse.ArgumentParser(description="Needle in a haystack across many files")
+    p.add_argument("--num-files", type=int, default=100)
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--model", default="gpt-5.4-mini")
+    p.add_argument("--worker-model", default="gpt-5.4-mini")
+    p.add_argument("--out-dir", default="examples/_runs/needle-filesystem")
+    args = p.parse_args()
 
-    pairs = (
-        [(r, w) for r in HARNESSES for w in HARNESSES] if args.all else [(args.root, args.workers)]
-    )
-    outcomes: list[Outcome] = []
-    for root_harness, worker_harness in pairs:
-        reason = missing(root_harness, args) or missing(worker_harness, args)
-        if reason:
-            print(f"skip {root_harness} root, {worker_harness} workers: {reason}")
-            continue
-        print(f"\n>>> {root_harness} root, {worker_harness} workers")
-        outcome = run_one(root_harness, worker_harness, args)
-        outcomes.append(outcome)
-        print(f"result {outcome.result!r}, correct {outcome.correct}, saved to {outcome.saved}")
+    out = Path(args.out_dir).resolve()
+    if out.exists():
+        shutil.rmtree(out)
+    haystack_dir = out / "haystack"
+    haystack_dir.mkdir(parents=True)
 
-    if not outcomes:
-        sys.exit("nothing ran")
-    print(f"\n{'root':<12} {'workers':<12} {'correct':<8} {'agents':<7} seconds")
-    for o in outcomes:
-        print(f"{o.root:<12} {o.workers:<12} {o.correct!s:<8} {o.agents:<7} {o.seconds:.0f}")
-    sys.exit(0 if all(o.correct for o in outcomes) else 1)
+    random.seed(args.seed)
+    answer = generate_haystack(haystack_dir, num_files=args.num_files)
+
+    g = Graph.open(out / "graph")
+    g.spawn(
+        "lead",
+        TASK.format(n=args.num_files, last=args.num_files - 1, haystack_dir=haystack_dir),
+        name="lead",
+        workdir=haystack_dir,
+    )
+
+    flow = Flow(
+        profiles={
+            "lead": AgentProfile(model=args.model),
+            "searcher": AgentProfile(model=args.worker_model),
+        },
+        hooks=[MaxDepth(1), Budget(seconds=120)],
+        concurrency=10,
+    )
+
+    started = time.monotonic()
+    flow.run(g)
+    elapsed = time.monotonic() - started
+    found = g.get("answer/final") or g.get("answer/found") or g.agent("lead").last_message
+    correct = answer in str(found)
+
+    print(f"\nResult: {found!r} | Expected: {answer} | Correct: {correct} | {elapsed:.1f}s")
+    print("\n" + g.format_tree())
+    if not correct:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
