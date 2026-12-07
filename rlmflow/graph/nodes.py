@@ -1,26 +1,21 @@
-"""What a graph holds: ``Node``s, ``Agent``s and the ``Edge``s between them.
+"""What a graph holds: ``Node``s and the ``Edge``s between them.
 
 A node is text, inputs and code. Running it binds each input as a REPL
-variable, then runs the code. An ``Agent`` is a node too, its agent's first:
-it adds the agent's name, task and config. Every other node names its agent
-in ``owner``.
+variable, then runs the code. An agent invocation's first node is an
+``AgentRoot``: it adds the name, task and configured agent. Every node names
+that root in ``root_id``.
 """
 
 from __future__ import annotations
 
-import contextvars
 import json
-import os
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import KW_ONLY, dataclass, field
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 if TYPE_CHECKING:
-    from rlmflow.graph.calls import CallLog
-    from rlmflow.graph.config import AgentConfig
     from rlmflow.graph.graph import Graph
 
 #: Code that does nothing: a node with only text and inputs.
@@ -33,6 +28,21 @@ DONE = "done"
 
 #: ``data["producer"]`` of nodes an agent wrote itself; anything else is news to it.
 SELF = "self"
+
+#: The ``data`` keys the engine reads. ``seen`` marks the node that ended a turn
+#: (how many of the agent's nodes that turn had seen). The turn ended the agent
+#: (``terminal``) or left it waiting for news (``idle``). ``final`` marks rlmflow
+#: asking for the last turn, ``dead`` a node whose REPL died, ``stopped`` why an
+#: agent was stopped, and ``workspace`` the files' snapshot after the node.
+SEEN_KEY = "seen"
+TERMINAL_KEY = "terminal"
+IDLE_KEY = "idle"
+FINAL_KEY = "final"
+DEAD_KEY = "dead"
+STOPPED_KEY = "stopped"
+WORKSPACE_KEY = "workspace"
+#: The image paths a node's tools attached, shown to the model with its output.
+IMAGES_KEY = "images"
 
 #: The edge kinds the engine writes and reads; any other kind is the application's.
 SPAWN = "spawn"
@@ -94,6 +104,65 @@ class LLMUsage:
         )
 
 
+class _MetadataDict(dict[str, Any]):
+    """A ``dict`` that notifies its owning ``Node``'s graph on top-level mutations.
+
+    Mutating a nested container in place (e.g. ``node.metadata['x'].append(1)``) is
+    not detected automatically — reassign the key or use ``record_metadata``.
+    """
+
+    __slots__ = ("_node",)
+
+    def __init__(self, initial: Any = (), *, node: Node | None = None) -> None:
+        super().__init__(initial or {})
+        self._node = node
+
+    def _touch(self) -> None:
+        node = self._node
+        if node is not None and node.graph is not None:
+            node.graph._mark_metadata_dirty(node.id)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._touch()
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        self._touch()
+        super().__delitem__(key)
+
+    def clear(self) -> None:
+        if self:
+            self._touch()
+        super().clear()
+
+    def pop(self, *args: Any) -> Any:
+        has_key = bool(args) and args[0] in self
+        result = super().pop(*args)
+        if has_key:
+            self._touch()
+        return result
+
+    def popitem(self) -> tuple[str, Any]:
+        result = super().popitem()
+        self._touch()
+        return result
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        if key not in self:
+            self._touch()
+        return super().setdefault(key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if args or kwargs:
+            self._touch()
+        super().update(*args, **kwargs)
+
+    def __ior__(self, other: Any) -> _MetadataDict:
+        if other:
+            self._touch()
+        return super().__ior__(other)
+
+
 @dataclass(eq=False, repr=False, slots=True)
 class Node:
     """One step of an agent's run: ``text``, ``input`` variables and ``code``.
@@ -103,8 +172,8 @@ class Node:
     and ``error`` are what that did. ``calls`` are its saved tool calls.
     ``data`` holds flags the engine reads (``seen``, ``terminal``, ``idle``,
     ``usage``, ...); ``metadata`` is open JSON for the application. Everything
-    after ``text`` is passed by keyword. ``owner`` (its agent's id), ``seq`` and ``graph`` are set by
-    the graph that adds it.
+    after ``text`` is passed by keyword. ``root_id`` (its ``AgentRoot``'s id),
+    ``seq`` and ``graph`` are set by the graph that adds it.
     """
 
     role: str = "user"
@@ -122,7 +191,7 @@ class Node:
     #: Who wrote it: ``"self"`` for the agent, else a sender (``"user"``, an agent id, ...).
     producer: str = ""
     id: str = field(default_factory=lambda: new_id("node"))
-    owner: str = ""
+    root_id: str = ""
     seq: int = -1
     #: Bumped by every edit; a run that started on an older version is discarded.
     version: int = 0
@@ -139,7 +208,20 @@ class Node:
         self.input = dict(self.input or {})
         self.code = self.code or PASS
         self.data = dict(self.data)
+        object.__setattr__(self, "metadata", _MetadataDict(self.metadata, node=self))
         self.producer = self.producer or (SELF if self.role == "assistant" else "user")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "metadata" and hasattr(self, "graph"):
+            wrapped = _MetadataDict(value, node=self)
+            if self.graph is not None:
+                self.graph._mark_metadata_dirty(self.id)
+            object.__setattr__(self, name, wrapped)
+            return
+        object.__setattr__(self, name, value)
+
+    def _set_metadata_clean(self, value: dict[str, Any]) -> None:
+        object.__setattr__(self, "metadata", _MetadataDict(value, node=self))
 
     def __repr__(self) -> str:
         return f"Node({self.role!r}, id={self.id!r}, state={self.state!r})"
@@ -148,132 +230,216 @@ class Node:
     def runs_code(self) -> bool:
         return self.code.strip() not in ("", PASS)
 
+    @property
+    def seen(self) -> int | None:
+        """How many of its agent's nodes the turn this node ended had seen; ``None`` if it ended none."""
+        return self.data.get(SEEN_KEY)
+
+    @property
+    def ends_turn(self) -> bool:
+        return SEEN_KEY in self.data
+
+    @property
+    def terminal(self) -> bool:
+        """It ended its agent."""
+        return bool(self.data.get(TERMINAL_KEY))
+
+    @property
+    def idle(self) -> bool:
+        """It left its agent waiting for news."""
+        return bool(self.data.get(IDLE_KEY))
+
+    @property
+    def final(self) -> bool:
+        """rlmflow asking for the agent's last turn."""
+        return bool(self.data.get(FINAL_KEY))
+
+    @property
+    def dead(self) -> bool:
+        """Its REPL died while running it."""
+        return bool(self.data.get(DEAD_KEY))
+
+    @property
+    def stopped(self) -> str | None:
+        """Why its agent was stopped here, if it was."""
+        return self.data.get(STOPPED_KEY)
+
+    @property
+    def workspace(self) -> Any:
+        """The files' snapshot after this node, if one was taken."""
+        return self.data.get(WORKSPACE_KEY)
+
     def _graph(self) -> Graph:
         if self.graph is None:
             raise LookupError(f"{self!r} is not in a graph")
         return self.graph
 
     @property
-    def agent(self) -> Agent:
-        """The agent this node belongs to."""
-        return self._graph()._roots[self.owner]
+    def root(self) -> AgentRoot:
+        """The ``AgentRoot`` whose chain contains this node."""
+        return self._graph()._roots[self.root_id]
 
-    def transcript(self) -> list[Node]:
-        """Its agent's nodes up to and including this one: what the agent had seen here."""
-        own = self._graph()._own[self.owner]
-        return own[: own.index(self) + 1]
+    def transcript(self, after: Node | None = None) -> list[Node]:
+        """Its root's nodes up to and including this one, after ``after`` if given."""
+        own = self._graph()._ensure_chain(self.root_id)
+        start = 0
+        if after is not None:
+            for idx, item in enumerate(own):
+                if item.id == after.id:
+                    start = idx + 1
+                    break
+        end = next(idx for idx, item in enumerate(own) if item.id == self.id)
+        return own[start : end + 1]
+
+
+def final_node(
+    result: Any,
+    seen: int,
+    *,
+    output: str = "",
+    error: bool = False,
+    data: dict[str, Any] | None = None,
+) -> Node:
+    """A step that ends its run with ``result``, after ``seen`` of its nodes."""
+    return Node(
+        "assistant",
+        result=result,
+        output=output,
+        error=error,
+        data={SEEN_KEY: seen, TERMINAL_KEY: True, **(data or {})},
+    )
 
 
 @dataclass(eq=False, repr=False, slots=True, kw_only=True)
-class Agent(Node):
-    """An agent: its first node, plus what only an agent has.
+class AgentRoot(Node):
+    """The first node of one agent invocation: its task and chain identity.
 
-    ``config_name`` names the Flow config it runs with (``None`` for a
-    top-level agent, which gets the run's ``root_config``). ``repl_id`` names
-    the REPL, workspace and session it runs in: its own id, unless a fork gave
-    it a new one. ``config_record`` is the JSON of the config it last ran
-    with, for viewers; a Flow never reads it back to run the agent.
+    ``agent`` names the Flow agent it runs with. ``repl_id`` names the REPL,
+    workspace and session it runs in: its own id, unless a fork gave it a new one.
     """
 
     name: str = ""
     task: str = ""
-    config_name: str | None = None
+    agent: str = "default"
     arg_descriptions: dict[str, str] = field(default_factory=dict)
     repl_id: str = ""
-    config_record: dict[str, Any] | None = None
-    _config: AgentConfig | None = field(default=None, init=False)
 
     def __repr__(self) -> str:
-        return f"Agent({self.name!r}, id={self.id!r})"
-
-    @property
-    def config(self) -> AgentConfig:
-        """The config a Flow bound to this agent, or the record of the last one that ran it."""
-        if self._config is None:
-            recorded = self.config_record
-            if recorded is None:
-                raise AttributeError(f"agent {self.name!r} has no config until a Flow runs it")
-            from rlmflow.graph.config import AgentConfig
-
-            self._config = AgentConfig.from_dict(recorded)
-        return self._config
-
-    def bind_config(self, config: AgentConfig, *, record: bool = True) -> None:
-        """Run this agent with ``config``; ``record`` keeps its JSON in ``config_record``."""
-        self._config = config
-        if record:
-            self.config_record = strict_json(config.to_dict(), "config")
+        return f"AgentRoot({self.name!r}, id={self.id!r})"
 
     def nodes(self) -> list[Node]:
-        """Its nodes, this one first, in the order they were added."""
-        return list(self._graph()._own[self.id])
+        """This root's nodes, in the order they were added."""
+        return list(self._graph()._ensure_chain(self.id))
+
+    def slice(self, start: int = 0, stop: int | None = None) -> list[Node]:
+        """A slice ``[start:stop]`` of this root's nodes, reading only those lines if unloaded."""
+        return self._graph()._slice_chain(self.id, start, stop)
+
+    def tail(self, n: int = 10) -> list[Node]:
+        """The last ``n`` nodes of this root, without loading earlier nodes if unloaded."""
+        if n <= 0:
+            return []
+        count = self.node_count
+        return self.slice(max(0, count - n), count)
+
+    def iter_nodes(self, *, batch: int = 100) -> Iterator[Node]:
+        """Stream this root's nodes in batches without caching the whole chain in memory."""
+        if batch <= 0:
+            raise ValueError("batch must be positive")
+        g = self._graph()
+        if self.id in g._chains:
+            yield from g._chains[self.id]
+            return
+        count = self.node_count
+        for offset in range(0, count, batch):
+            yield from self.slice(offset, min(count, offset + batch))
+
+    @property
+    def node_count(self) -> int:
+        """Number of nodes in this root's chain (no disk load if unloaded)."""
+        g = self._graph()
+        if self.id in g._chains:
+            return len(g._chains[self.id])
+        return g._summaries[self.id].node_count
+
+    @property
+    def error_count(self) -> int:
+        """Number of error nodes in this root's chain (no disk load if unloaded)."""
+        g = self._graph()
+        if self.id in g._chains:
+            return sum(1 for node in g._chains[self.id] if node.error)
+        return g._summaries[self.id].error_count
 
     def last_turn(self) -> Node | None:
-        """The node that ended its latest turn: the last one with ``seen``."""
-        for node in reversed(self._graph()._own[self.id]):
-            if "seen" in node.data:
-                return node
-        return None
+        """The node that ended its latest step: the last one with ``seen``."""
+        g = self._graph()
+        if self.id in g._chains:
+            for node in reversed(g._chains[self.id]):
+                if node.ends_turn:
+                    return node
+            return None
+        summary = g._summaries.get(self.id)
+        if summary is None or summary.last_turn_index is None:
+            return None
+        found = self.slice(summary.last_turn_index, summary.last_turn_index + 1)
+        return found[0] if found else None
 
     def status(self) -> str:
-        """``"done"``, ``"idle"`` (waiting for news), or ``"running"``.
-
-        Unfinished nodes, or nodes from others that arrived after its last turn
-        started, mean ``running``. Otherwise the last turn says: ``terminal`` is
-        done, ``idle`` is idle, anything else is still working.
-        """
-        own = self._graph()._own[self.id]
+        """``"done"``, ``"idle"`` (waiting for news), or ``"running"``."""
+        g = self._graph()
+        if self.id not in g._chains:
+            return g._summaries[self.id].status
+        own = g._chains[self.id]
         if own[-1].state != DONE:
             return "running"
         turn = self.last_turn()
         if turn is None:
             return "running"
-        if any(node.producer != SELF for node in own[turn.data["seen"] :]):
+        if any(node.producer != SELF for node in own[turn.seen :]):
             return "running"
-        if turn.data.get("terminal"):
+        if turn.terminal:
             return "done"
-        if turn.data.get("idle"):
+        if turn.idle:
             return "idle"
         return "running"
 
     def final_result(self) -> Any:
-        """What it finished with, or ``None`` until it is done."""
+        """The terminal result, or ``None`` until this agent finishes."""
         if self.status() != "done":
             return None
         turn = self.last_turn()
         return turn.result if turn is not None else None
 
-    def parent(self) -> Agent | None:
-        """The agent that launched this one; ``None`` when top-level."""
-        g = self._graph()
-        parent_id = g._parent.get(self.id)
-        return g._roots.get(parent_id) if parent_id else None
+    def parent(self) -> AgentRoot | None:
+        """The agent root that launched this one; ``None`` when top-level."""
+        parent_id = self._graph()._parent.get(self.id)
+        return self._graph()._roots.get(parent_id) if parent_id else None
 
-    def children(self) -> list[Agent]:
-        """Agents this one launched, in creation order."""
+    def children(self) -> list[AgentRoot]:
+        """The agent roots this one launched, in creation order."""
         g = self._graph()
         return [g._roots[i] for i in g._children.get(self.id, ()) if i in g._roots]
 
-    def subtree(self) -> list[Agent]:
-        """This agent and every agent it launched, transitively, depth first."""
-        found: list[Agent] = []
-        stack: list[Agent] = [self]
+    def subtree(self) -> list[AgentRoot]:
+        """This root and every root below it, transitively, depth first."""
+        found: list[AgentRoot] = []
+        stack = [self]
         while stack:
             current = stack.pop()
             found.append(current)
             stack.extend(reversed(current.children()))
         return found
 
-    def lineage(self) -> list[Agent]:
-        """Its top-level ancestor first, ending with this agent."""
-        chain: list[Agent] = [self]
+    def lineage(self) -> list[AgentRoot]:
+        """Top-level ancestor first, ending with this root."""
+        chain = [self]
         while (parent := chain[-1].parent()) is not None and parent not in chain:
             chain.append(parent)
         return chain[::-1]
 
     def path(self) -> str:
-        """Agent names from the top, joined with dots: ``root.worker-0``."""
-        return ".".join(agent.name for agent in self.lineage())
+        """Root names from the top, joined with dots: ``root.worker-0``."""
+        return ".".join(root.name for root in self.lineage())
 
 
 @dataclass(slots=True)
@@ -293,119 +459,29 @@ class Edge:
         return self.kind in EDGE_KINDS
 
 
-@dataclass(frozen=True, slots=True)
-class Step:
-    """One agent at one of its nodes.
-
-    Every node that finishes is streamed as a ``Step``; tools see the step of
-    the node whose code is running. ``replaying`` marks code rerun to rebuild
-    a REPL; ``calls`` is the running node's ``CallLog``, which tools save to.
-    """
-
-    graph: Graph
-    agent: Agent
-    node: Node
-    replaying: bool = False
-    calls: CallLog | None = None
-
-    @classmethod
-    def latest(cls, graph: Graph, agent: Agent) -> Step:
-        """The agent at its last node."""
-        return cls(graph, agent, agent.nodes()[-1])
-
-    @property
-    def config(self) -> AgentConfig:
-        return self.agent.config
-
-    @property
-    def edges(self) -> list[Edge]:
-        """The edges into and out of ``node``."""
-        return self.graph.edges(touching=self.node.id)
-
-
-_active_step: contextvars.ContextVar[Step | None] = contextvars.ContextVar(
-    "rlmflow_active_step", default=None
-)
-
-
-def current_step() -> Step | None:
-    """The step whose code is running, if any."""
-    return _active_step.get()
-
-
-@contextmanager
-def running_step(step: Step | None) -> Iterator[None]:
-    """Run the enclosed code as part of ``step``."""
-    token = _active_step.set(step)
-    try:
-        yield
-    finally:
-        _active_step.reset(token)
-
-
-#: Key of the image paths a node's tools attached, shown to the model with its output.
-IMAGES_KEY = "images"
-
-
-def attach_image(path: str | os.PathLike[str]) -> None:
-    """Show the image file at ``path`` to the model along with the running node's output.
-
-    The graph records the path, not the pixels, so the file must outlive the run's
-    use of it. Harnesses that don't send images to their model ignore it.
-    """
-    step = current_step()
-    if step is None:
-        raise RuntimeError("attach_image can only be called while a node runs")
-    if not step.replaying:
-        step.node.data.setdefault(IMAGES_KEY, []).append(os.path.abspath(os.fspath(path)))
-
-
-def record_metadata(
-    key: str, value: Any, *, append: bool = False, node: Node | None = None
-) -> None:
-    """Set ``metadata[key]`` on ``node``, or on the node whose code is running.
-
-    ``append`` keeps a list at ``key``. Values must be JSON. Nothing is recorded
-    while code is rerun to rebuild a REPL.
-    """
-    step = current_step()
-    if step is not None and step.replaying:
-        return
-    target = node or (step.node if step is not None else None)
-    if target is None:
-        raise RuntimeError("metadata can only be recorded while a node runs")
-    if not isinstance(key, str) or not key.strip():
-        raise ValueError("metadata key must be a non-empty string")
-    stored = strict_json(value, f"metadata {key!r}")
-    if not append:
-        target.metadata[key] = stored
-        return
-    existing = target.metadata.setdefault(key, [])
-    if not isinstance(existing, list):
-        raise TypeError(f"metadata {key!r} is not a list")
-    existing.append(stored)
-
-
 __all__ = [
+    "DEAD_KEY",
     "DONE",
     "EDGE_KINDS",
+    "FINAL_KEY",
+    "IDLE_KEY",
     "IMAGES_KEY",
     "PASS",
     "READY",
     "RETURN",
     "RUNNING",
+    "SEEN_KEY",
     "SELF",
     "SPAWN",
+    "STOPPED_KEY",
+    "TERMINAL_KEY",
+    "WORKSPACE_KEY",
     "WRITE",
-    "Agent",
     "Edge",
     "LLMUsage",
     "Node",
-    "Step",
-    "attach_image",
-    "current_step",
+    "AgentRoot",
+    "final_node",
     "new_id",
-    "record_metadata",
-    "running_step",
     "strict_json",
 ]
