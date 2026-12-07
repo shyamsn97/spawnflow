@@ -234,6 +234,7 @@ jobs:
             args+=(--prerelease)
           fi
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
             "${args[@]}" \
             dist/* \
             release-manifest.json
