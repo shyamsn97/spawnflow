@@ -1,135 +1,88 @@
-"""Needle in a massive in-memory input.
+"""Needle in a massive haystack: 1M lines, root chunks and fans out parallel searchers.
 
-Inspired by alexzhang13/rlm-minimal's million-line magic-number demo. This
-version passes the haystack as a single REPL input instead of writing many
-files, so the agent must chunk `haystack` and fan out parallel child
-agents.
+Matches the original `needle/haystack.py` setup (1,000,000 random-word lines with one
+`The magic number is <7-digit-number>` planted between 40%-60%).
 
-Usage:
-    python examples/needle/haystack.py
-    python examples/needle/haystack.py --no-viz
-    python examples/needle/haystack.py --num-lines 1000000
-    python examples/needle/haystack.py --docker-image rlmflow:local
+Run:
+    uv run python examples/needle/haystack.py
+    uv run python examples/needle/haystack.py --num-lines 1000000
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import random
+import shutil
 import string
-import sys
+import time
 from pathlib import Path
 
-from rlmflow import Agent, Checkpoint, ClaudeCode, DockerRuntime, Flow, Graph, Pi
-from rlmflow.view import LiveTree
+from rlmflow import Agent, Flow, Graph
 
-examples_dir = next(path for path in Path(__file__).resolve().parents if path.name == "examples")
-if str(examples_dir) not in sys.path:
-    sys.path.insert(0, str(examples_dir))
+TASK = (
+    "A massive text file is at `{haystack_file}` ({num_lines:,} lines). Exactly one line matches "
+    "`The magic number is <number>`. Find and return ONLY the 7-digit number.\n"
+    "Split the line range into chunks and spawn parallel `searcher` workers with "
+    "`rlm spawn --agent searcher --name chunk_N \"Search lines A..B of {haystack_file} ...\"`. "
+    "Reply without calling bash to pause at 0 tokens until they finish, then `rlm get` their "
+    "results and reply with the magic number."
+)
 
 
-def generate_massive_context(
-    num_lines: int = 1_000_000,
-    *,
-    answer: str | None = None,
-) -> tuple[str, str, int]:
-    print(f"Generating massive context with {num_lines:,} lines...")
-
+def generate_massive_context(num_lines: int = 1_000_000, *, seed: int = 7) -> tuple[str, str, int]:
+    random.seed(seed)
     words = ["blah", "random", "text", "data", "content", "information", "sample"]
-    answer = answer or "".join(random.choices(string.digits, k=7))
-
-    lines = []
-    for _ in range(num_lines):
-        n = random.randint(3, 8)
-        lines.append(" ".join(random.choice(words) for _ in range(n)))
-
-    if num_lines <= 0:
-        raise ValueError("--num-lines must be positive")
-
+    answer = "".join(random.choices(string.digits, k=7))
+    lines = [" ".join(random.choice(words) for _ in range(random.randint(3, 8))) for _ in range(num_lines)]
     low = min(num_lines - 1, max(0, int(num_lines * 0.4)))
     high = min(num_lines - 1, max(low, int(num_lines * 0.6)))
     needle_line = random.randint(low, high)
     lines[needle_line] = f"The magic number is {answer}"
-
-    print(f"Magic number inserted at line {needle_line}")
+    print(f"Generated {num_lines:,} lines; magic number {answer} at line {needle_line}")
     return "\n".join(lines), answer, needle_line
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Needle in a massive haystack input")
-    parser.add_argument("--num-lines", type=int, default=1_000_000)
-    parser.add_argument("--model", default="gpt-6.1-terra")
-    parser.add_argument("--fast-model", default="gpt-6-luna")
-    parser.add_argument(
-        "--docker-image",
-        default=None,
-        help="If set, run agent code inside this Docker image (e.g. rlmflow:local).",
+def main() -> None:
+    p = argparse.ArgumentParser(description="Needle in a 1M-line haystack")
+    p.add_argument("--num-lines", type=int, default=1_000_000)
+    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--model", default="gpt-5.4-mini")
+    p.add_argument("--worker-model", default="gpt-5.4-mini")
+    p.add_argument("--out-dir", default="examples/_runs/needle-haystack")
+    args = p.parse_args()
+
+    out = Path(args.out_dir).resolve()
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+
+    text, answer, _ = generate_massive_context(args.num_lines, seed=args.seed)
+    haystack_file = out / "haystack.txt"
+    haystack_file.write_text(text, encoding="utf-8")
+
+    g = Graph.open(out / "graph")
+    root = g.spawn(
+        TASK.format(haystack_file=haystack_file, num_lines=args.num_lines),
+        name="lead",
+        agent="lead",
     )
-    parser.add_argument("--max-depth", type=int, default=1)
-    parser.add_argument("--max-iters", type=int, default=15)
-    parser.add_argument(
-        "--harness",
-        default="repl",
-        choices=["repl", "claude_code", "pi"],
-        help="What runs the root agent; workers always use the REPL harness (filesystem.py mixes both).",
+    flow = Flow(
+        agents={
+            "lead": Agent(model=args.model, max_turns=15, max_depth=1),
+            "searcher": Agent(model=args.worker_model, max_turns=10, max_depth=0),
+        },
+        concurrency=8,
     )
-    parser.add_argument("--no-viz", action="store_true", help="Disable the live agent tree")
-    parser.add_argument(
-        "--out-dir",
-        default=str(Path(__file__).resolve().parents[1] / "_runs" / "needle-haystack"),
-        help="Save the final run here (default: examples/_runs/needle-haystack/).",
-    )
-    args = parser.parse_args()
 
-    if args.docker_image:
-        print(f">>> DOCKER RUNTIME  image={args.docker_image}")
-    else:
-        print(">>> LOCAL RUNTIME")
-
-    haystack, answer, _needle_line = generate_massive_context(num_lines=args.num_lines)
-
-    runtime = DockerRuntime(args.docker_image) if args.docker_image else None
-
-    agents = {"default": Agent(args.model, max_depth=args.max_depth, max_iters=args.max_iters)}
-    if args.fast_model:
-        agents["searcher"] = Agent(
-            args.fast_model,
-            description="cheap model for searching one chunk",
-            max_iters=args.max_iters,
-            max_depth=0,
-        )
-    if args.harness != "repl":
-        # Claude Code and pi pick their own model; --model is the REPL agent's.
-        harness = {"claude_code": ClaudeCode, "pi": Pi}[args.harness]
-        agents[args.harness] = harness(max_depth=args.max_depth, max_iters=args.max_iters)
-    flow = Flow(agents=agents, runtime=runtime)
-    g = Graph()
-    root = g.start(
-        agent="default" if args.harness == "repl" else args.harness,
-        task=(
-            "I'm looking for a magic number buried somewhere in the haystack in "
-            "`haystack`. What is it? Chunk the string and search the "
-            "pieces in parallel."
-        ),
-        haystack=haystack,
-    )
-    out_dir = Path(args.out_dir)
-    consumers = []
-    if not args.no_viz:
-        consumers.append(LiveTree(title="Needle haystack search"))
-    if args.out_dir:
-        consumers.append(Checkpoint(out_dir))
-
-    flow.run(g, hooks=consumers)
-
-    print(f"\n{'=' * 40}")
-    result = root.final_result()
-    print(f"Result:         {result}")
-    print(f"Actual answer:  {answer}")
-    print(f"Correct:        {answer in str(result)}")
-    print(f"Run saved to    {out_dir}")
-
-    flow.close()
+    started = time.monotonic()
+    asyncio.run(flow.run(g))
+    elapsed = time.monotonic() - started
+    correct = answer in str(root.result)
+    print(f"\nResult: {root.result!r} | Expected: {answer} | Correct: {correct} | {elapsed:.1f}s")
+    print("\n" + g.format_tree())
+    if not correct:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

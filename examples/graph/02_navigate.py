@@ -1,44 +1,25 @@
-"""Navigating a graph: each agent's nodes, its children, and their results."""
+"""Graph tour 02: navigate turns, children, subtree, and historical files (offline)."""
 
 from __future__ import annotations
 
-import importlib.util
+import tempfile
 from pathlib import Path
 
-from rlmflow import Graph, Node
-from rlmflow.view.text import kind
-
-
-def build_graph():
-    spec = importlib.util.spec_from_file_location(
-        "graph_01_query", Path(__file__).with_name("01_query.py")
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError("could not load 01_query.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.build_graph()
-
-
-def print_tree(g: Graph, agent: Node, depth: int = 0) -> None:
-    """One indented line per node of ``agent``, then each child below it."""
-    pad = "  " * depth
-    print(f"{pad}{agent.path()} [{agent.status()}]")
-    for node in agent.nodes():
-        print(f"{pad}  {kind(node)}")
-    for child in agent.children():
-        print_tree(g, child, depth + 1)
+from rlmflow import Graph
 
 
 def main() -> None:
-    g, root = build_graph()
+    with tempfile.TemporaryDirectory() as tmp:
+        g = Graph.open(Path(tmp) / "run")
+        r = g.spawn("Edit app.py", name="coder")
+        (r.workdir / "app.py").write_text("x = 1\n", encoding="utf-8")
+        r.record("echo 'x = 1' > app.py", "ok")
+        (r.workdir / "app.py").write_text("x = 2\n", encoding="utf-8")
+        r.record("echo 'x = 2' > app.py", "ok")
 
-    print_tree(g, root)
-    print("\nagents:", [agent.path() for agent in root.subtree()])
-    print("children:", [child.path() for child in root.children()])
-    for child in root.children():
-        print(f"{child.path()} result:", child.final_result())
-    print("len(root.nodes()):", len(root.nodes()))
+        print("Turn 1 app.py:", r.turns[1].read("app.py").strip())
+        print("Turn 2 app.py:", r.turns[2].read("app.py").strip())
+        print("Subtree:", [x.name for x in r.subtree()])
 
 
 if __name__ == "__main__":

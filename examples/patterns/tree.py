@@ -1,47 +1,37 @@
-"""Recursive tree: a root launches section agents, and each section launches two of its own.
-
-    python examples/patterns/tree.py --model gpt-6.1-terra
-
-The run is saved under ``examples/_runs/patterns/tree``; render it with
-``rlmflow render gif examples/_runs/patterns/tree tree.gif``.
-"""
+"""Minimal self-replicating tree pattern: root spawns workers under a subtree `Budget`."""
 
 from __future__ import annotations
 
-import argparse
 import asyncio
-import sys
 from pathlib import Path
 
-from rlmflow import Agent, Flow, Graph
-
-examples_dir = next(p for p in Path(__file__).resolve().parents if p.name == "examples")
-if str(examples_dir) not in sys.path:
-    sys.path.insert(0, str(examples_dir))
-
-from common import add_model_args, example_run_dir, print_run  # noqa: E402
-
-TASK = """Write a short field guide to three kinds of clouds: cumulus, stratus and cirrus.
-Launch one agent per cloud kind. Tell each to launch two agents of its own, one to
-describe what the cloud looks like and one to describe the weather it brings, and to
-combine their answers into its section. Combine the three sections and submit the guide."""
+from rlmflow import Agent, Budget, Flow, Graph
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    add_model_args(parser)
-    args = parser.parse_args()
-
-    flow = Flow(agents={"default": Agent(model=args.model, max_depth=2)})
-    g = Graph()
-    root = g.start(TASK)
-    out_dir = example_run_dir("patterns") / "tree"
-    try:
-        asyncio.run(print_run(flow, g, out_dir, width=28))
-    finally:
-        flow.runtime.close()
-    print(f"\n{root.final_result()}\n\nsaved {out_dir}")
+async def run_tree(task: str, *, out_dir: Path, model: str = "gpt-5") -> Graph:
+    g = Graph.open(out_dir)
+    root = g.spawn(
+        f'{task}\n\nSplit independent subtasks using `rlm spawn --agent worker "..."`, '
+        "reply without calling bash to pause while they run, then collect with `rlm get <id>`.",
+        name="root",
+        agent="lead",
+    )
+    flow = Flow(
+        {
+            "lead": Agent(model=model, max_depth=1),
+            "worker": Agent(model=model, max_depth=0),
+        },
+        concurrency=6,
+    )
+    flow.add_budget(Budget(root=root, seconds=300, usd=5.0))
+    await flow.run(g)
+    return g
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(
+        run_tree(
+            "Summarize the pros and cons of SQLite vs. content-addressed object stores.",
+            out_dir=Path("examples/_runs/tree"),
+        )
+    )

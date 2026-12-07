@@ -32,6 +32,8 @@ SYSTEMS = ("claude_code", "claude_code_rlmflow", "rlmflow", "direct")
 PRICES = {
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5},
     "gpt-5": {"input": 1.25, "output": 10.0, "cache_read": 0.125},
+    "gpt-5.4": {"input": 2.5, "output": 15.0, "cache_read": 0.25},
+    "gpt-5.4-mini": {"input": 0.25, "output": 2.0, "cache_read": 0.025},
 }
 
 
@@ -159,36 +161,36 @@ def claude_rlmflow(task: str, workdir: Path, limits: Limits, model: str, depth: 
 
 
 def rlmflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) -> Outcome:
-    """rlmflow's REPL harness as the root, billed to ``ANTHROPIC_API_KEY``."""
-    from benchmarks.table.flows import repl_workers
-    from rlmflow import Budget, Checkpoint, Graph
+    """rlmflow v2 bash-native graph harness."""
+    from rlmflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
-    os.environ["RLMFLOW_BENCH_MODEL"] = model
-    os.environ["RLMFLOW_BENCH_DEPTH"] = str(depth)
-    flow = repl_workers(workdir)
-    budget = Budget(tokens=tokens_for(limits.budget_usd, model))
-    g = Graph()
-    root = g.start(task)
-    run_dir = workdir / ".rlmflow" / "runs" / "repl"
+    run_dir = workdir / ".rlmflow" / "run"
+    g = Graph.open(run_dir)
+    root = g.spawn("worker", task, name="root", workdir=workdir)
+    flow = Flow(
+        profiles={"worker": AgentProfile(model=model)},
+        hooks=[
+            MaxDepth(depth),
+            Budget(seconds=limits.minutes * 60, usd=limits.budget_usd),
+        ],
+        concurrency=8,
+    )
+
     error = None
-
-    async def drive() -> None:
-        await flow.arun(g, hooks=[budget, Checkpoint(str(run_dir))])
-
     start = time.monotonic()
     try:
-        asyncio.run(asyncio.wait_for(drive(), timeout=limits.minutes * 60))
-    except TimeoutError:
-        error = "timeout"
-    finally:
-        flow.runtime.close_repls()
-    result = root.final_result()
+        flow.run(g)
+    except Exception as exc:  # noqa: BLE001
+        error = f"{type(exc).__name__}: {exc}"
+
+    answer_path = workdir / "answer.txt"
+    text = answer_path.read_text().strip() if answer_path.exists() else root.last_message
     return Outcome(
         "rlmflow",
         time.monotonic() - start,
         cost(g.usage(), model),
         agents=len(g.agents()),
-        text=result if isinstance(result, str) else json.dumps(result, default=str),
+        text=text,
         error=error,
         run_dir=str(run_dir),
     )
