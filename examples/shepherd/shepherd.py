@@ -20,7 +20,7 @@ if str(SHEPHERD_DIR) not in sys.path:
 from play import save as save_game  # noqa: E402
 from sokoban import Sokoban  # noqa: E402
 
-from rlmflow import AgentProfile, Budget, Flow, Graph  # noqa: E402
+from spawnflow import AgentProfile, Budget, Flow, Graph  # noqa: E402
 
 BOARD = [
     "############",
@@ -54,7 +54,7 @@ A refused action stops the turn there: nothing moved, and the printed board tell
 you where you actually are. That is a misread square, not a lost position — so read
 the board, take your position from it, and pick a push from the list it gives you.
 
-The board is the only authority on how the game is going. Run `rlm idle` in bash
+The board is the only authority on how the game is going. Run `spawnflow idle` in bash
 ONLY when it printed SOLVED, or when its list of possible pushes says none / doomed."""
 
 WORKER_SYSTEM = f"""\
@@ -62,7 +62,7 @@ Play Sokoban via `python3 play.py` in bash. You are the man on the board and hav
 - `python3 play.py show` — print the ruled board, legal pushes, scoreboard, and standing order.
 - `python3 play.py step <row> <col> <dir>` — walks you to `(row, col)` and shoves the box straight ahead.
 - `python3 play.py push <dir>` — shove straight ahead from where you already stand.
-- `rlm idle` — call when SOLVED or genuinely STUCK.
+- `spawnflow idle` — call when SOLVED or genuinely STUCK.
 
 {SOKOBAN_RULES}
 
@@ -91,7 +91,7 @@ EXACTLY {n} dicts shaped like:
   {{"rewind": k, "order": ["B2->G4 entering from (r,c)", "B1->G1 entering from (r,c)", "B3->G5 entering from (r,c)"]}}
 
 Spend the {n} slots on different rewind depths and different box->goal pairings.
-Once `plans.json` is written and valid JSON with {n} entries, run `rlm idle`."""
+Once `plans.json` is written and valid JSON with {n} entries, run `spawnflow idle`."""
 
 PICK_QUERY = """\
 All {n} branches have played. Each one's plan, outcome, and final board:
@@ -101,7 +101,7 @@ All {n} branches have played. Each one's plan, outcome, and final board:
 Pick the branch to keep. A solved board beats any unsolved one, and among solves
 fewer total pushes is better. Write your decision starting with:
 `Picked branch_N: <one sentence on why>`
-using `rlm put pick/decision "Picked branch_N: ..."` and then run `rlm idle`."""
+using `spawnflow put pick/decision "Picked branch_N: ..."` and then run `spawnflow idle`."""
 
 
 def play_jam(worker, jam_pushes: int) -> list:
@@ -210,7 +210,7 @@ def run_shepherd(args: argparse.Namespace) -> None:
             f"You have been rewound {k} pushes back from the jam. Abandon the old plan.\n"
             f"Standing order: lock {order_str}.\n"
             f"Run `python3 play.py show` first to see the current board and legal pushes, "
-            f"then solve in as few pushes as possible and run `rlm idle` when SOLVED."
+            f"then solve in as few pushes as possible and run `spawnflow idle` when SOLVED."
         )
         b = worker.fork(at=cut_snap.sha, name=f"branch_{i}")
         b.inject(prompt)

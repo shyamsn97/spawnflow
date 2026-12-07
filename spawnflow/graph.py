@@ -471,6 +471,45 @@ class Agent:
             event_data={"op": "replace", "index": index},
         )
 
+    def compact(
+        self,
+        summary: str,
+        *,
+        keep_head: int = 1,
+        keep_tail: int = 6,
+    ) -> Snapshot:
+        """Losslessly compact the active context: keep head + summary + recent tail without splitting tool pairs."""
+        head = self.head
+        shas = list(head.message_shas)
+        if len(shas) <= keep_head + keep_tail + 1:
+            return head
+        msgs = [Message.from_obj(msha, self.graph.store.get_obj(msha)) for msha in shas]
+        tail_start = max(keep_head, len(shas) - keep_tail)
+        # Never cut in the middle of an (assistant tool_call, tool result) pair
+        while tail_start > keep_head and msgs[tail_start].role == "tool":
+            tail_start -= 1
+        if tail_start <= keep_head:
+            return head
+        summary_sha = _store_message(
+            self.graph.store,
+            "user",
+            f"[compacted turns {keep_head}..{tail_start - 1}]\n{summary}",
+        )
+        new_shas = shas[:keep_head] + [summary_sha] + shas[tail_start:]
+        return self._commit(
+            op="compact",
+            state=self.state,
+            message_shas=new_shas,
+            tree_sha=head.tree_sha,
+            meta={
+                "dropped": tail_start - keep_head,
+                "kept_head": keep_head,
+                "kept_tail": len(shas) - tail_start,
+            },
+            event_kind="edit",
+            event_data={"op": "compact", "dropped": tail_start - keep_head},
+        )
+
     def strip_reasoning(self) -> Snapshot:
         head = self.head
         new_shas: list[str] = []
@@ -526,31 +565,55 @@ class Agent:
         *,
         at: str | None = None,
         name: str | None = None,
+        profile: str | None = None,
         workdir: str | Path | None = None,
+        key: str | None = None,
+        task: str | None = None,
+        shared_workdir: bool = False,
         inherit_watches: bool = False,
     ) -> Agent:
-        """Branch a new `Agent` from snapshot `at` (default: current `head`), restoring workspace."""
+        """Branch a new `Agent` from snapshot `at` (default: current `head`), sharing context zero-copy."""
+        if key is not None:
+            existing = self.graph._spawn_keys.get((self.id, key))
+            if existing is not None:
+                return Agent(self.graph, existing)
+
         snap = self.head if at is None else Snapshot.from_obj(at, self.graph.store.get_obj(at))
         new_id = uid("a")
         branch_name = name or f"{self.name}-fork-{new_id[-4:]}"
-        dst_dir = Path(workdir) if workdir is not None else self.graph.store.workdirs_dir / new_id
-        if snap.tree_sha is not None:
+        if workdir is not None:
+            dst_dir = Path(workdir)
+        elif shared_workdir:
+            dst_dir = self.workdir
+        else:
+            dst_dir = self.graph.store.workdirs_dir / new_id
+
+        if dst_dir.resolve() == self.workdir.resolve():
+            dst_dir.mkdir(parents=True, exist_ok=True)
+        elif snap.tree_sha is not None:
             self.graph.store.restore_tree(snap.tree_sha, dst_dir)
-        elif self.workdir.exists() and dst_dir.resolve() != self.workdir.resolve():
+        elif self.workdir.exists():
             shutil.copytree(self.workdir, dst_dir, dirs_exist_ok=True)
         else:
             dst_dir.mkdir(parents=True, exist_ok=True)
 
+        msg_shas = list(snap.message_shas)
+        if task:
+            msg_shas.append(_store_message(self.graph.store, "user", task))
+
         watches = [w.as_dict() for w in self.watches] if inherit_watches else []
         ts = time.time()
+        meta: dict[str, Any] = {"forked_from": self.id, "at": snap.sha}
+        if key is not None:
+            meta["spawn_key"] = key
         payload: dict[str, Any] = {
             "parent": snap.sha,
             "agent_id": new_id,
             "op": "fork",
             "state": str(NodeState.RUNNING),
-            "message_shas": list(snap.message_shas),
+            "message_shas": msg_shas,
             "ts": ts,
-            "meta": {"forked_from": self.id, "at": snap.sha},
+            "meta": dict(meta),
         }
         if snap.tree_sha is not None:
             payload["tree_sha"] = snap.tree_sha
@@ -559,7 +622,7 @@ class Agent:
         record = {
             "id": new_id,
             "name": branch_name,
-            "profile": self.profile,
+            "profile": profile or self.profile,
             "parent_id": self.id,
             "workdir": str(dst_dir),
             "head": head_sha,
@@ -567,7 +630,7 @@ class Agent:
             "created_at": ts,
             "usage": Usage().as_dict(),
             "watches": watches,
-            "meta": {"forked_from": self.id, "at": snap.sha},
+            "meta": meta,
         }
         self.graph._register_agent(record)
         self.graph._emit(
@@ -578,6 +641,7 @@ class Agent:
                 "from_agent_id": self.id,
                 "at_sha": snap.sha,
                 "name": branch_name,
+                "key": key,
                 "state": str(NodeState.RUNNING),
             },
         )

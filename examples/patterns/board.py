@@ -1,11 +1,11 @@
-"""Task board pattern: N peers atomically claim tasks using `rlm put --if-absent`."""
+"""Task board pattern: N peers atomically claim tasks using `spawnflow put --if-absent`."""
 
 from __future__ import annotations
 
 import shutil
 from pathlib import Path
 
-from rlmflow import AgentProfile, Budget, Flow, Graph
+from spawnflow import AgentProfile, Budget, Flow, Graph
 
 
 def run_board(
@@ -20,11 +20,11 @@ def run_board(
     for i in range(workers):
         g.spawn(
             "worker",
-            "Check `rlm list todo/` and `rlm list claim/`.\n"
-            "Claim an unclaimed task atomically with `rlm put claim/tK --if-absent worker_i`.\n"
+            "Check `spawnflow list todo/` and `spawnflow list claim/`.\n"
+            "Claim an unclaimed task atomically with `spawnflow put claim/tK --if-absent worker_i`.\n"
             "If the claim fails (already claimed), pick another unclaimed task.\n"
-            "Write your solution to `rlm put done/tK '<solution>'`, then check if any unclaimed "
-            "tasks remain. When all tasks are claimed/done, run `rlm idle`.",
+            "Write your solution to `spawnflow put done/tK '<solution>'`, then check if any unclaimed "
+            "tasks remain. When all tasks are claimed/done, run `spawnflow idle`.",
             name=f"worker_{i}",
         )
 

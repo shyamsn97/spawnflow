@@ -62,15 +62,14 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -e . pytest "${{ matrix.openai }}" "${{ matrix.anthropic }}"
-      - run: pytest -q tests/test_llm.py
+      - run: pytest -q tests/test_llm_and_flow_edges.py
       - name: Construct both provider clients
         env:
           OPENAI_API_KEY: test
           ANTHROPIC_API_KEY: test
         run: |
           python - <<'PY'
-          from rlmflow.llm.anthropic import AnthropicClient
-          from rlmflow.llm.openai import OpenAIClient
+          from spawnflow.llm import AnthropicClient, OpenAIClient
 
           OpenAIClient("test")
           AnthropicClient("test")
@@ -91,4 +90,4 @@ jobs:
           cache: pip
       - run: pip install -e ".[dev]"
       - run: python -m pip check
-      - run: pytest -q --strict-markers --cov=rlmflow --cov-report=term-missing
+      - run: pytest -q --strict-markers --cov=spawnflow --cov-report=term-missing

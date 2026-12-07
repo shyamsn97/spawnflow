@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 
-from rlmflow import Graph
+from spawnflow import Graph
 
 
 def main() -> None:

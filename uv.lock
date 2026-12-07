@@ -2836,66 +2836,6 @@ wheels = [
 ]
 
 [[package]]
-name = "rlmflow"
-version = "0.9.0"
-source = { editable = "." }
-
-[package.optional-dependencies]
-all = [
-    { name = "anthropic" },
-    { name = "datasets" },
-    { name = "openai" },
-]
-anthropic = [
-    { name = "anthropic" },
-]
-bench = [
-    { name = "datasets" },
-]
-dev = [
-    { name = "openai" },
-    { name = "pytest" },
-    { name = "pytest-cov" },
-    { name = "pytest-timeout" },
-    { name = "ruff" },
-]
-docs = [
-    { name = "mdformat" },
-    { name = "mdformat-gfm" },
-    { name = "mkdocs" },
-    { name = "mkdocs-jupyter" },
-    { name = "mkdocs-literate-nav" },
-    { name = "mkdocs-material" },
-    { name = "mkdocstrings", extra = ["python"] },
-]
-openai = [
-    { name = "openai" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "anthropic", marker = "extra == 'all'", specifier = ">=1.0" },
-    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=1.0" },
-    { name = "datasets", marker = "extra == 'all'", specifier = ">=2.19" },
-    { name = "datasets", marker = "extra == 'bench'", specifier = ">=2.19" },
-    { name = "mdformat", marker = "extra == 'docs'", specifier = ">=0.7" },
-    { name = "mdformat-gfm", marker = "extra == 'docs'", specifier = ">=0.3" },
-    { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6" },
-    { name = "mkdocs-jupyter", marker = "extra == 'docs'", specifier = ">=0.25" },
-    { name = "mkdocs-literate-nav", marker = "extra == 'docs'", specifier = ">=0.6" },
-    { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },
-    { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.26" },
-    { name = "openai", marker = "extra == 'all'", specifier = ">=3.0" },
-    { name = "openai", marker = "extra == 'dev'", specifier = ">=3.0" },
-    { name = "openai", marker = "extra == 'openai'", specifier = ">=3.0" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
-    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
-    { name = "pytest-timeout", marker = "extra == 'dev'", specifier = ">=2.0" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
-]
-provides-extras = ["openai", "anthropic", "bench", "docs", "all", "dev"]
-
-[[package]]
 name = "rpds-py"
 version = "2026.6.3"
 source = { registry = "https://pypi.org/simple" }
@@ -3069,6 +3009,66 @@ sdist = { url = "https://files.pythonhosted.org/packages/69/99/a6ca3beb3ccacb41f
 wheels = [
     { url = "https://files.pythonhosted.org/packages/eb/dc/ad025c1ee131eba60c69f4dd5779b18fcf1e6b21a343e2162a84d5d133c7/soupsieve-2.9.2-py3-none-any.whl", hash = "sha256:8089a26fd974ca7a1f30276d3d8492ab266ab15af581642dfe8aa162e0c1c823", size = 37370, upload-time = "2026-08-07T00:57:23.524Z" },
 ]
+
+[[package]]
+name = "spawnflow"
+version = "0.1.0"
+source = { editable = "." }
+
+[package.optional-dependencies]
+all = [
+    { name = "anthropic" },
+    { name = "datasets" },
+    { name = "openai" },
+]
+anthropic = [
+    { name = "anthropic" },
+]
+bench = [
+    { name = "datasets" },
+]
+dev = [
+    { name = "openai" },
+    { name = "pytest" },
+    { name = "pytest-cov" },
+    { name = "pytest-timeout" },
+    { name = "ruff" },
+]
+docs = [
+    { name = "mdformat" },
+    { name = "mdformat-gfm" },
+    { name = "mkdocs" },
+    { name = "mkdocs-jupyter" },
+    { name = "mkdocs-literate-nav" },
+    { name = "mkdocs-material" },
+    { name = "mkdocstrings", extra = ["python"] },
+]
+openai = [
+    { name = "openai" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "anthropic", marker = "extra == 'all'", specifier = ">=1.0" },
+    { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=1.0" },
+    { name = "datasets", marker = "extra == 'all'", specifier = ">=2.19" },
+    { name = "datasets", marker = "extra == 'bench'", specifier = ">=2.19" },
+    { name = "mdformat", marker = "extra == 'docs'", specifier = ">=0.7" },
+    { name = "mdformat-gfm", marker = "extra == 'docs'", specifier = ">=0.3" },
+    { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6" },
+    { name = "mkdocs-jupyter", marker = "extra == 'docs'", specifier = ">=0.25" },
+    { name = "mkdocs-literate-nav", marker = "extra == 'docs'", specifier = ">=0.6" },
+    { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },
+    { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.26" },
+    { name = "openai", marker = "extra == 'all'", specifier = ">=3.0" },
+    { name = "openai", marker = "extra == 'dev'", specifier = ">=3.0" },
+    { name = "openai", marker = "extra == 'openai'", specifier = ">=3.0" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
+    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=5.0" },
+    { name = "pytest-timeout", marker = "extra == 'dev'", specifier = ">=2.0" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
+]
+provides-extras = ["openai", "anthropic", "bench", "docs", "all", "dev"]
 
 [[package]]
 name = "stack-data"

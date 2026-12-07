@@ -4,14 +4,14 @@ Agent `bash` commands are executed by a `BashRunner` passed to `Flow(..., runner
 
 ## `LocalBashRunner` (default)
 
-Runs bash commands as local subprocesses in each agent's `workdir`, with `RLM_URL` and `RLM_AGENT_ID` set and `rlm` on `PATH`. Fast and zero-overhead for trusted local workloads.
+Runs bash commands as local subprocesses in each agent's `workdir`, with `SPAWNFLOW_URL` and `SPAWNFLOW_AGENT_ID` set and `rlm` on `PATH`. Fast and zero-overhead for trusted local workloads.
 
 ## `DockerBashRunner`
 
-Runs each bash command inside a Docker container with the agent's `workdir` mounted and the `rlm` client binary mounted read-only (`/rlm/bin:ro`), bridging back to the host via `host.docker.internal`:
+Runs each bash command inside a Docker container with the agent's `workdir` mounted and the `rlm` client binary mounted read-only (`/spawnflow/bin:ro`), bridging back to the host via `host.docker.internal`:
 
 ```python
-from rlmflow import AgentProfile, DockerBashRunner, Flow
+from spawnflow import AgentProfile, DockerBashRunner, Flow
 
 flow = Flow(
     profiles={"worker": AgentProfile(model="gpt-5.4-mini")},

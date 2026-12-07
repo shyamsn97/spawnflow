@@ -5,9 +5,9 @@ each task scores what's in the directory, so every system is scored the same
 way. All three get the same task text and the same model:
 
 - ``claude_code``: ``claude -p TASK``.
-- ``claude_code_rlmflow``: ``claude -p "/rlmflow:run TASK"`` with the rlmflow
+- ``claude_code_spawnflow``: ``claude -p "/spawnflow:run TASK"`` with the spawnflow
   plugin; its workers are Claude Code sessions (``flows.claude_code_workers``).
-- ``rlmflow``: rlmflow's REPL harness as the root, and its workers
+- ``spawnflow``: spawnflow's REPL harness as the root, and its workers
   (``flows.repl_workers``).
 - ``direct``: one model call with ``context.txt`` pasted into the prompt, no
   tools; the reply is the answer.
@@ -26,7 +26,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 MODEL = "claude-sonnet-5-5"
-SYSTEMS = ("claude_code", "claude_code_rlmflow", "rlmflow", "direct")
+SYSTEMS = ("claude_code", "claude_code_spawnflow", "spawnflow", "direct")
 
 #: Dollars per million tokens: Sonnet 5.5 list prices, from ALE-Bench's ``calc_cost.py``.
 PRICES = {
@@ -62,13 +62,13 @@ class Outcome:
 def run(
     system: str, task: str, workdir: Path, limits: Limits, model: str = MODEL, depth: int = 1
 ) -> Outcome:
-    """``depth`` is the rlmflow systems' ``max_depth``; plain Claude Code ignores it."""
+    """``depth`` is the spawnflow systems' ``max_depth``; plain Claude Code ignores it."""
     if system == "claude_code":
         return claude(system, task, workdir, limits, model)
-    if system == "claude_code_rlmflow":
-        return claude_rlmflow(task, workdir, limits, model, depth)
-    if system == "rlmflow":
-        return rlmflow(task, workdir, limits, model, depth)
+    if system == "claude_code_spawnflow":
+        return claude_spawnflow(task, workdir, limits, model, depth)
+    if system == "spawnflow":
+        return spawnflow(task, workdir, limits, model, depth)
     if system == "direct":
         return direct(task, workdir, limits, model)
     raise ValueError(f"unknown system {system!r}; known: {', '.join(SYSTEMS)}")
@@ -129,28 +129,28 @@ def claude(
     )
 
 
-def claude_rlmflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) -> Outcome:
-    """Claude Code as the root of an rlmflow run; the cost adds the workers' sessions."""
-    from rlmflow import Graph
+def claude_spawnflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) -> Outcome:
+    """Claude Code as the root of an spawnflow run; the cost adds the workers' sessions."""
+    from spawnflow import Graph
 
-    plugin = REPO / "rlmflow" / "plugin"
+    plugin = REPO / "spawnflow" / "plugin"
     outcome = claude(
-        "claude_code_rlmflow",
-        f"/rlmflow:run {task}",
+        "claude_code_spawnflow",
+        f"/spawnflow:run {task}",
         workdir,
         limits,
         model,
         args=("--plugin-dir", str(plugin)),
         env={
-            "RLMFLOW_FLOW": "benchmarks.table.flows:claude_code_workers",
-            "RLMFLOW_BENCH_MODEL": model,
-            "RLMFLOW_BENCH_DEPTH": str(depth),
-            "RLMFLOW_BENCH_CLAUDE_TOKEN": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", ""),
+            "SPAWNFLOW_FLOW": "benchmarks.table.flows:claude_code_workers",
+            "SPAWNFLOW_BENCH_MODEL": model,
+            "SPAWNFLOW_BENCH_DEPTH": str(depth),
+            "SPAWNFLOW_BENCH_CLAUDE_TOKEN": os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", ""),
             "PYTHONPATH": os.pathsep.join(filter(None, [str(REPO), os.environ.get("PYTHONPATH")])),
             "PATH": os.pathsep.join([str(REPO / ".venv" / "bin"), os.environ["PATH"]]),
         },
     )
-    runs = sorted((workdir / ".rlmflow" / "runs").glob("*"))
+    runs = sorted((workdir / ".spawnflow" / "runs").glob("*"))
     if runs:
         g = Graph.load(runs[-1])
         workers = [agent for agent in g.agents() if agent.config_name is not None]
@@ -160,11 +160,11 @@ def claude_rlmflow(task: str, workdir: Path, limits: Limits, model: str, depth: 
     return outcome
 
 
-def rlmflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) -> Outcome:
-    """rlmflow v2 bash-native graph harness."""
-    from rlmflow import AgentProfile, Budget, Flow, Graph, MaxDepth
+def spawnflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) -> Outcome:
+    """spawnflow v2 bash-native graph harness."""
+    from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
-    run_dir = workdir / ".rlmflow" / "run"
+    run_dir = workdir / ".spawnflow" / "run"
     g = Graph.open(run_dir)
     root = g.spawn("worker", task, name="root", workdir=workdir)
     flow = Flow(
@@ -186,7 +186,7 @@ def rlmflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) ->
     answer_path = workdir / "answer.txt"
     text = answer_path.read_text().strip() if answer_path.exists() else root.last_message
     return Outcome(
-        "rlmflow",
+        "spawnflow",
         time.monotonic() - start,
         cost(g.usage(), model),
         agents=len(g.agents()),
@@ -198,7 +198,7 @@ def rlmflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) ->
 
 def direct(task: str, workdir: Path, limits: Limits, model: str) -> Outcome:
     """The whole document in one prompt; the reply is written to ``answer.txt``."""
-    from rlmflow.llm import client_for
+    from spawnflow.llm import client_for
 
     prompt = (
         f"{task}\n\nInstead of writing a file, reply with only the answer. "
@@ -225,7 +225,7 @@ def cost(usage, model: str) -> float:
 
 
 def tokens_for(budget_usd: float, model: str) -> int:
-    """A token budget worth ``budget_usd``, priced as input; rlmflow's budget is soft."""
+    """A token budget worth ``budget_usd``, priced as input; spawnflow's budget is soft."""
     return int(budget_usd / PRICES[model]["input"] * 1e6)
 
 

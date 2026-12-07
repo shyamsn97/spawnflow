@@ -14,17 +14,17 @@ import string
 import time
 from pathlib import Path
 
-from rlmflow import AgentProfile, Budget, Flow, Graph, MaxDepth
+from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
 TASK = (
     "There are {n} text files (`file_0000.txt` .. `file_{last:04d}.txt`) in `{haystack_dir}`. "
     "Exactly one line in one file matches `The magic number is <number>`.\n"
     "1. Split the filenames into batches and spawn parallel `searcher` agents using:\n"
-    '   `rlm spawn --profile searcher --key batch_N --name batch_N "Search file_0000.txt..file_0009.txt '
-    'in {haystack_dir} for `The magic number is <number>`. If found, run `rlm put answer/found <7-digit-number>`, then `rlm idle`."`\n'
-    "2. After spawning all batches, run `rlm idle` to sleep at 0 tokens while searchers run.\n"
-    "3. When woken, check `rlm list answer/` and `rlm get answer/found`. Once you have verified the "
-    "7-digit number, run `rlm put answer/final <number>` and `rlm idle`."
+    '   `spawnflow spawn --profile searcher --key batch_N --name batch_N "Search file_0000.txt..file_0009.txt '
+    'in {haystack_dir} for `The magic number is <number>`. If found, run `spawnflow put answer/found <7-digit-number>`, then `spawnflow idle`."`\n'
+    "2. After spawning all batches, run `spawnflow idle` to sleep at 0 tokens while searchers run.\n"
+    "3. When woken, check `spawnflow list answer/` and `spawnflow get answer/found`. Once you have verified the "
+    "7-digit number, run `spawnflow put answer/final <number>` and `spawnflow idle`."
 )
 
 

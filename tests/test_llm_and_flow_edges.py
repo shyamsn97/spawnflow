@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from rlmflow import (
+from spawnflow import (
     AgentProfile,
     BadRequestError,
     Flow,
@@ -15,8 +15,8 @@ from rlmflow import (
     NodeState,
     Usage,
 )
-from rlmflow.llm import _parse_bash_args, _to_responses_input
-from rlmflow.store import ObjectStore
+from spawnflow.llm import _parse_bash_args, _to_responses_input
+from spawnflow.store import ObjectStore
 
 
 def test_parse_bash_args_handles_bad_json() -> None:
@@ -89,7 +89,7 @@ def test_bad_request_recovery_strips_reasoning_and_retries(tmp_path: Path) -> No
             assert all(not m.reasoning_items for m in messages)
             return LLMResponse(
                 text="recovered",
-                tool_calls=({"id": "c2", "command": "rlm idle"},),
+                tool_calls=({"id": "c2", "command": "spawnflow idle"},),
             )
 
     llm = Flaky400LLM()
@@ -124,7 +124,7 @@ def test_multi_tool_calls_and_incomplete_continuation(tmp_path: Path) -> None:
                 text="both tools",
                 tool_calls=(
                     {"id": "c1", "command": "echo A > a.txt"},
-                    {"id": "c2", "command": "echo B > b.txt && rlm idle"},
+                    {"id": "c2", "command": "echo B > b.txt && spawnflow idle"},
                 ),
             )
 

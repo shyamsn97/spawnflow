@@ -6,13 +6,15 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .graph import Agent, Event, Graph, NodeState
+from .graph import Agent, Event, Graph, Message, NodeState
 
 if TYPE_CHECKING:
     from .flow import Flow
 
 FINAL_TURN_AT = 0.8
-BUDGET_WARN_TEXT = "[budget nearly spent — save your best work/findings now and run `rlm idle`]"
+BUDGET_WARN_TEXT = (
+    "[budget nearly spent — save your best work/findings now and run `spawnflow idle`]"
+)
 
 
 @dataclass(frozen=True)
@@ -129,7 +131,7 @@ class Budget:
 
 @dataclass(frozen=True)
 class MaxDepth:
-    """Refuse `rlm spawn` when parent depth >= `limit`."""
+    """Refuse `spawnflow spawn` when parent depth >= `limit`."""
 
     limit: int
 
@@ -141,7 +143,7 @@ class MaxDepth:
 
 @dataclass(frozen=True)
 class MaxChildren:
-    """Refuse `rlm spawn` when a parent already has `limit` direct children."""
+    """Refuse `spawnflow spawn` when a parent already has `limit` direct children."""
 
     limit: int
 
@@ -153,7 +155,7 @@ class MaxChildren:
 
 @dataclass(frozen=True)
 class MaxAlive:
-    """Refuse `rlm spawn` when total agents in `Graph` >= `limit`."""
+    """Refuse `spawnflow spawn` when total agents in `Graph` >= `limit`."""
 
     limit: int
 
@@ -165,10 +167,10 @@ class MaxAlive:
 
 @dataclass(frozen=True)
 class AutoResume:
-    """Agent Teams continuous mode: re-wake agents that call `rlm idle` until stopped by a hook/budget."""
+    """Agent Teams continuous mode: re-wake agents that call `spawnflow idle` until stopped by a hook/budget."""
 
     prompt: str = (
-        "[auto-resume: keep improving your solution; check `rlm list` for peers' findings]"
+        "[auto-resume: keep improving your solution; check `spawnflow list` for peers' findings]"
     )
     profiles: tuple[str, ...] | None = None
 
@@ -228,7 +230,7 @@ class WatchWake:
     def _wake_agent(self, agent: Agent, key: str, now: float) -> None:
         self._last_wake[agent.id] = now
         prefix = key.rsplit("/", 1)[0] + "/" if "/" in key else ""
-        hint = f"rlm list {prefix}".strip()
+        hint = f"spawnflow list {prefix}".strip()
         agent.inject(f"[watch: updated {key} — run `{hint}`]", reason="watch_wake")
 
     def _flush(self, g: Graph, agent_id: str) -> None:
@@ -241,7 +243,7 @@ class WatchWake:
         self._last_wake[agent_id] = time.monotonic()
         sample = sorted(keys)
         label = sample[0] if len(sample) == 1 else f"{len(sample)} keys ({sample[0]}, ...)"
-        agent.inject(f"[watch: updated {label} — run `rlm list`]", reason="watch_wake")
+        agent.inject(f"[watch: updated {label} — run `spawnflow list`]", reason="watch_wake")
 
 
 @dataclass
@@ -249,7 +251,9 @@ class CadenceWake:
     """Legion-style periodic wake for `IDLE` agents in specific profiles."""
 
     profiles: dict[str, float]
-    prompt: str = "[cadence check — review `rlm list` / `rlm status` and take action if needed]"
+    prompt: str = (
+        "[cadence check — review `spawnflow list` / `spawnflow status` and take action if needed]"
+    )
 
     def start(self, flow: Flow, g: Graph) -> None:
         for profile, interval_s in self.profiles.items():
@@ -269,12 +273,77 @@ class CadenceWake:
         flow.call_later(g, interval_s, _tick)
 
 
+@dataclass
+class Compact:
+    """Lossless context compaction hook: summarizes older turns via `flow.llm_query` in `before_step`."""
+
+    max_tokens: int | None = 80_000
+    max_chars: int | None = None
+    max_messages: int | None = None
+    keep_head: int = 1
+    keep_recent: int = 6
+    model: str | None = None
+    profiles: set[str] | None = None
+    prompt: str = (
+        "Summarize the agent's progress, key findings, files created/edited, and remaining work "
+        "from these earlier turns concisely and accurately so the agent can continue seamlessly."
+    )
+
+    def _should_compact(self, agent: Agent, msgs: list[Message]) -> bool:
+        if len(msgs) <= self.keep_head + self.keep_recent + 1:
+            return False
+        if self.max_messages is not None and len(msgs) > self.max_messages:
+            return True
+        total_chars = sum(len(m.text) + sum(len(str(tc)) for tc in m.all_tool_calls) for m in msgs)
+        if self.max_chars is not None and total_chars > self.max_chars:
+            return True
+        if self.max_tokens is not None:
+            last_in = 0
+            for snap in reversed(agent.history):
+                if snap.op == "step" and snap.usage.input_tokens:
+                    last_in = snap.usage.input_tokens
+                    break
+            est_tokens = last_in if last_in else total_chars // 4
+            if est_tokens > self.max_tokens:
+                return True
+        return False
+
+    async def before_step(self, flow: Flow, agent: Agent) -> None:
+        if self.profiles is not None and agent.profile not in self.profiles:
+            return
+        msgs = agent.messages()
+        if not self._should_compact(agent, msgs):
+            return
+        tail_start = max(self.keep_head, len(msgs) - self.keep_recent)
+        while tail_start > self.keep_head and msgs[tail_start].role == "tool":
+            tail_start -= 1
+        if tail_start <= self.keep_head:
+            return
+        middle = msgs[self.keep_head : tail_start]
+        lines: list[str] = []
+        for idx, m in enumerate(middle, start=self.keep_head):
+            cmd_hint = ""
+            if m.all_tool_calls:
+                cmds = [str(tc.get("command", ""))[:200] for tc in m.all_tool_calls]
+                cmd_hint = f" [bash: {'; '.join(cmds)}]"
+            body = m.text[:2000]
+            lines.append(f"[{idx}] {m.role}{cmd_hint}: {body}")
+        transcript = "\n".join(lines)
+        summary = await flow.llm_query(transcript, model=self.model, system=self.prompt)
+        agent.compact(
+            summary.strip() or "(empty summary)",
+            keep_head=self.keep_head,
+            keep_tail=self.keep_recent,
+        )
+
+
 __all__ = [
     "BUDGET_WARN_TEXT",
     "FINAL_TURN_AT",
     "AutoResume",
     "Budget",
     "CadenceWake",
+    "Compact",
     "MaxAlive",
     "MaxChildren",
     "MaxDepth",

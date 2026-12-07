@@ -1,9 +1,9 @@
-# rlmflow docs
+# spawnflow docs
 
 ## Start here
 
 - [Usage](usage.md): `Graph`, `AgentProfile`, `Flow`, host tools (`llm_query`), streaming, forking, and Docker runners.
-- [Agents](agents.md): the 2-state lifecycle (`RUNNING ↔ IDLE`), bash execution, `rlm` CLI commands, and coordination patterns.
+- [Agents](agents.md): the 2-state lifecycle (`RUNNING ↔ IDLE`), bash execution, `spawnflow` CLI commands, and coordination patterns.
 - [Command line](cli.md): every `rlm` command available inside an agent's bash shell.
 
 ## Guides
@@ -22,5 +22,5 @@
 
 - [Shepherd walkthrough](shepherd.md): zero-copy `fork(at=sha)` branching on Sokoban with zero context replay.
 - [Example results](example_results.md): verified v2 runs across needle, peers, review, board, boids, shepherd, and OOLONG.
-- [Positioning](positioning.md): how rlmflow compares to other agent frameworks.
+- [Positioning](positioning.md): how spawnflow compares to other agent frameworks.
 - [Internals](internals.md): the scheduler, bridge, event loop, and disk layout.

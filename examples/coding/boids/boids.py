@@ -1,4 +1,4 @@
-"""Boids, built by three peer agents with no manager using atomic KV claims (`rlm put --if-absent`).
+"""Boids, built by three peer agents with no manager using atomic KV claims (`spawnflow put --if-absent`).
 
 Run:
     uv run python examples/coding/boids/boids.py
@@ -20,7 +20,7 @@ if str(BOIDS_DIR) not in sys.path:
 
 from validate import validate_project, write_report  # noqa: E402
 
-from rlmflow import AgentProfile, Budget, Flow, Graph  # noqa: E402
+from spawnflow import AgentProfile, Budget, Flow, Graph  # noqa: E402
 
 PEERS = ("peer1", "peer2", "peer3")
 
@@ -40,21 +40,21 @@ unhurried."""
 TEAM = """\
 You are {name}, one of three peers ({peers}) building this together in one
 shared working directory. There is no manager: coordinate through the shared
-KV (`rlm list`, `rlm get <key>`, `rlm put <key> [--if-absent] <val>`) and
-direct peer messages (`rlm send <peer> "<msg>"` for bugs in another peer's file).
+KV (`spawnflow list`, `spawnflow get <key>`, `spawnflow put <key> [--if-absent] <val>`) and
+direct peer messages (`spawnflow send <peer> "<msg>"` for bugs in another peer's file).
 
 Protocol:
-1. Run `rlm list` first (and again before deciding what to do next).
-2. One peer plans: try `rlm put plan/spec --if-absent "<file breakdown & interfaces>"`.
-   If it already exists, run `rlm get plan/spec` and claim an unclaimed file.
+1. Run `spawnflow list` first (and again before deciding what to do next).
+2. One peer plans: try `spawnflow put plan/spec --if-absent "<file breakdown & interfaces>"`.
+   If it already exists, run `spawnflow get plan/spec` and claim an unclaimed file.
 3. Before writing any file, claim it atomically:
-     `rlm put claim/<filename> --if-absent {name}`
+     `spawnflow put claim/<filename> --if-absent {name}`
    Only edit files you claimed.
-4. When a file is ready, record `rlm put done/<filename> "{name}: <1-line summary>"`.
+4. When a file is ready, record `spawnflow put done/<filename> "{name}: <1-line summary>"`.
 5. Test the app in headless Chrome with:
      python3 {open_page} index.html
 6. When every planned file is done and the app loads cleanly with no JS errors,
-   run `rlm idle`.
+   run `spawnflow idle`.
 
 {spec}"""
 

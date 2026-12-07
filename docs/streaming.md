@@ -15,21 +15,22 @@ async for ev in flow.stream(g, until=lambda e: e.kind == "put" and e.data.get("k
 
 Hooks enforce policy and wake agents. Implement any subset of these 5 methods:
 
-| Seam | Called when | Can do |
-| --- | --- | --- |
-| `start(g, flow)` | Stream starts | Register timers (`flow.call_later`), initial setup |
-| `before_step(agent, g, flow)` | Before an agent's LLM call | Inspect budget/state; raise `Stop` or put agent idle |
-| `before_launch(parent, profile, task, g, flow)` | Before `rlm spawn` | Enforce depth/width/alive limits (return `False` or raise to reject) |
-| `after_event(ev, g, flow)` | After each durable `Event` lands | Wake agents (`flow.wake`), fork branches, stop stream |
-| `end(g, flow)` | Stream finishes | Cleanup or summary logging |
+| Seam                                            | Called when                      | Can do                                                               |
+| ----------------------------------------------- | -------------------------------- | -------------------------------------------------------------------- |
+| `start(g, flow)`                                | Stream starts                    | Register timers (`flow.call_later`), initial setup                   |
+| `before_step(agent, g, flow)`                   | Before an agent's LLM call       | Inspect budget/state; raise `Stop` or put agent idle                 |
+| `before_launch(parent, profile, task, g, flow)` | Before `spawnflow spawn`         | Enforce depth/width/alive limits (return `False` or raise to reject) |
+| `after_event(ev, g, flow)`                      | After each durable `Event` lands | Wake agents (`flow.wake`), fork branches, stop stream                |
+| `end(g, flow)`                                  | Stream finishes                  | Cleanup or summary logging                                           |
 
 ### Built-in hooks
 
 - **`Budget(tokens=..., usd=..., seconds=..., turns=..., scope=...)`**: stops the stream (or idles a scoped subtree) when any cap is hit. Includes `llm_query` usage in global `g.usage()`.
-- **`MaxDepth(n)`**: blocks `rlm spawn` deeper than `n`.
+- **`Compact(max_tokens=80_000, max_chars=..., max_messages=..., keep_head=1, keep_recent=6)`**: losslessly summarizes older turns via `flow.llm_query` in `before_step` without splitting `(assistant, tool)` pairs or losing prior snapshots.
+- **`MaxDepth(n)`**: blocks `spawnflow spawn` deeper than `n`.
 - **`MaxChildren(n)`**: caps children per parent agent.
 - **`MaxAlive(n)`**: caps total simultaneously `RUNNING` agents.
-- **`WatchWake(min_gap=...)`**: wakes `IDLE` agents whose `rlm watch <prefix> [--match STR]` matches a `put` event (excluding the author, with optional coalescing gap).
+- **`WatchWake(min_gap=...)`**: wakes `IDLE` agents whose `spawnflow watch <prefix> [--match STR]` matches a `put` event (excluding the author, with optional coalescing gap).
 - **`CadenceWake(profiles={"steward": 30.0})`**: periodically wakes `IDLE` agents of matching profiles via `flow.call_later`.
 - **`AutoResume(max_retries=...)`**: resumes agents on transient errors.
 - **`Stop`**: exception a hook can raise to halt the current stream cleanly.

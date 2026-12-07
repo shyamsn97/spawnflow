@@ -49,10 +49,10 @@ class BashRunner(Protocol):
     ) -> BashResult: ...
 
 
-def ensure_rlm_shim(bin_dir: Path) -> Path:
-    """Create a portable, stdlib-only `rlm` executable (works locally, in Docker, and on Modal)."""
+def ensure_cli_shim(bin_dir: Path) -> Path:
+    """Create a portable, stdlib-only `spawnflow` executable (works locally, in Docker, and on Modal)."""
     bin_dir.mkdir(parents=True, exist_ok=True)
-    shim = bin_dir / "rlm"
+    shim = bin_dir / "spawnflow"
     client_src = (Path(__file__).resolve().parent / "client.py").read_text(encoding="utf-8")
     script = "#!/usr/bin/env python3\n" + client_src
     if not shim.exists() or shim.read_text(encoding="utf-8") != script:
@@ -72,10 +72,10 @@ def _finalize_output(
     text = raw_out.decode("utf-8", errors="replace")
     truncated_path: str | None = None
     if len(text) > max_output_chars:
-        full_path = workdir / ".rlm" / "last_output.txt"
+        full_path = workdir / ".spawnflow" / "last_output.txt"
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_text(text, encoding="utf-8")
-        truncated_path = ".rlm/last_output.txt"
+        truncated_path = ".spawnflow/last_output.txt"
         half = max_output_chars // 2
         omitted = len(text) - max_output_chars
         text = (
@@ -183,13 +183,15 @@ class DockerBashRunner:
             f"{self.host_gateway}:host-gateway",
         ]
         if bin_dir is not None:
-            cmd.extend(["-v", f"{bin_dir.resolve()}:/rlm/bin:ro"])
+            cmd.extend(["-v", f"{bin_dir.resolve()}:/spawnflow/bin:ro"])
         for k, v in (env or {}).items():
-            if k == "RLM_URL":
+            if k == "SPAWNFLOW_URL":
                 v = v.replace("127.0.0.1", self.host_gateway).replace("0.0.0.0", self.host_gateway)
             cmd.extend(["-e", f"{k}={v}"])
         cmd.extend(self.extra_args)
-        shell_cmd = f'export PATH="/rlm/bin:$PATH"; {command}' if bin_dir is not None else command
+        shell_cmd = (
+            f'export PATH="/spawnflow/bin:$PATH"; {command}' if bin_dir is not None else command
+        )
         cmd.extend([self.image, "bash", "-c", shell_cmd])
         return cmd
 

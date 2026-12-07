@@ -11,7 +11,7 @@ from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Literal
 
-from .bash import BASH_TOOL, BashRunner, LocalBashRunner, ensure_rlm_shim
+from .bash import BASH_TOOL, BashRunner, LocalBashRunner, ensure_cli_shim
 from .bridge import Bridge
 from .graph import Agent, Event, Graph, Message, NodeState, _store_message
 from .hooks import Stop, WatchWake
@@ -23,24 +23,24 @@ Until = Literal["done", "step", "idle"] | Callable[[Event], bool]
 DEFAULT_PROMPT = """\
 You are an autonomous coding agent with a single tool: `bash`.
 Every turn MUST invoke `bash`. Keep calling `bash` across turns until your task is completely finished and verified.
-ONLY run `rlm idle` when you have completely finished your task (e.g. written all required output files) OR after spawning child agents to wait for them — NEVER append `rlm idle` to an exploratory command.
+ONLY run `spawnflow idle` when you have completely finished your task (e.g. written all required output files) OR after spawning child agents to wait for them — NEVER append `spawnflow idle` to an exploratory command.
 
-Available `rlm` commands inside bash:
-- `rlm idle` — transition to IDLE (0 tokens) ONLY when finished or waiting on spawned children/peers
-- `rlm spawn [--key K] [--profile P] <task>` — spawn a child agent (idempotent on --key)
-- `rlm status` — list all agents (id, name, profile, state, workdir)
-- `rlm send <id|name> <msg>` — wake/message a specific agent
-- `rlm put <key-or-prefix/> [--if-absent] <val>` — write to shared KV (trailing '/' appends; --if-absent for atomic claims)
-- `rlm get <key>` / `rlm list [prefix]` — read shared KV
-- `rlm watch <prefix> [--match STR]` / `rlm unwatch <prefix>` — opt-in wake when matching KV keys are written
-- `rlm ctx` / `rlm drop <i>` / `rlm replace <i> <text>` — inspect or prune your own context window
-- `rlm tools` / `rlm call <name> [json]` — invoke host tools (pass `-` to read JSON from stdin). Built-in: `llm_query` (`{"prompt": "..."}`) for fast one-shot sub-LLM calls.
+Available `spawnflow` commands inside bash:
+- `spawnflow idle` — transition to IDLE (0 tokens) ONLY when finished or waiting on spawned children/peers
+- `spawnflow spawn [--fork] [--shared-workdir] [--key K] [--profile P] <task>` — spawn a child agent (idempotent on --key; add --fork to clone your current context zero-copy)
+- `spawnflow status` — list all agents (id, name, profile, state, workdir)
+- `spawnflow send <id|name> <msg>` — wake/message a specific agent
+- `spawnflow put <key-or-prefix/> [--if-absent] <val>` — write to shared KV (trailing '/' appends; --if-absent for atomic claims)
+- `spawnflow get <key>` / `spawnflow list [prefix]` — read shared KV
+- `spawnflow watch <prefix> [--match STR]` / `spawnflow unwatch <prefix>` — opt-in wake when matching KV keys are written
+- `spawnflow ctx` / `spawnflow drop <i>` / `spawnflow replace <i> <text>` — inspect or prune your own context window
+- `spawnflow tools` / `spawnflow call <name> [json]` — invoke host tools (pass `-` to read JSON from stdin). Built-in: `llm_query` (`{"prompt": "..."}`) for fast one-shot sub-LLM calls.
 
-Store code and artifacts in files in your workspace, and share findings/claims via `rlm put`.
-For large semantic tasks (classifying or extracting across many lines/chunks), batch chunks into parallel `rlm call llm_query -` calls from Python/bash rather than writing brittle keyword heuristics.
+Store code and artifacts in files in your workspace, and share findings/claims via `spawnflow put`.
+For large semantic tasks (classifying or extracting across many lines/chunks), batch chunks into parallel `spawnflow call llm_query -` calls from Python/bash rather than writing brittle keyword heuristics.
 """
 
-NO_BASH_NUDGE = "[error: no bash tool call — run `bash` to keep working, or run `rlm idle` when finished/waiting]"
+NO_BASH_NUDGE = "[error: no bash tool call — run `bash` to keep working, or run `spawnflow idle` when finished/waiting]"
 MAX_NO_BASH_STREAK = 3
 
 
@@ -256,7 +256,7 @@ class Flow:
             all_hooks.append(WatchWake())
 
         stream = self._streams[g.id] = Stream(g, all_hooks)
-        bin_dir = ensure_rlm_shim(g.dir / ".rlm" / "bin")
+        bin_dir = ensure_cli_shim(g.dir / ".spawnflow" / "bin")
         bridge_host = getattr(self.runner, "bridge_host", "127.0.0.1")
         try:
             async with self._live(stream, bridge_host=bridge_host) as bridge:
@@ -353,7 +353,7 @@ class Flow:
                 parent = stream.g.agent(child.parent_id)
                 if parent.state == NodeState.IDLE:
                     parent.inject(
-                        f"[idle: child {child.name} ({child.id}) finished — check workspace or `rlm list`]",
+                        f"[idle: child {child.name} ({child.id}) finished — check workspace or `spawnflow list`]",
                         from_agent_id=child.id,
                         reason="child_idle",
                     )
@@ -577,9 +577,9 @@ class Flow:
 
         tool_outputs: list[tuple[str, str]] = []
         env = {
-            "RLM_URL": bridge_url,
-            "RLM_AGENT_ID": agent.id,
-            "RLM_GRAPH_DIR": str(g.dir),
+            "SPAWNFLOW_URL": bridge_url,
+            "SPAWNFLOW_AGENT_ID": agent.id,
+            "SPAWNFLOW_GRAPH_DIR": str(g.dir),
         }
 
         for tc in calls:

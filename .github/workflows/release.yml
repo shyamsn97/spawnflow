@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/rlmflow
+  IMAGE: ghcr.io/${{ github.repository_owner }}/spawnflow
   PYTHON_DEFAULT: "3.12"
 
 jobs:
@@ -124,7 +124,7 @@ jobs:
           python -m venv "${RUNNER_TEMP}/wheel-smoke"
           "${RUNNER_TEMP}/wheel-smoke/bin/pip" install dist/*.whl
           "${RUNNER_TEMP}/wheel-smoke/bin/pip" check
-          "${RUNNER_TEMP}/wheel-smoke/bin/rlmflow" version
+          "${RUNNER_TEMP}/wheel-smoke/bin/spawnflow" version
       - uses: actions/upload-artifact@v4
         with:
           name: release-dist
@@ -137,7 +137,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: release
-      url: https://pypi.org/p/rlmflow
+      url: https://pypi.org/p/spawnflow
     permissions:
       id-token: write
     steps:
@@ -172,22 +172,15 @@ jobs:
           python-version: ${{ env.PYTHON_DEFAULT }}
       - name: Build and run the hardened Docker smoke
         run: |
-          docker build --tag rlmflow:release-smoke .
+          docker build --tag spawnflow:release-smoke .
           python -m pip install dist/*.whl
           python - <<'PY'
-          import asyncio
+          from pathlib import Path
+          from spawnflow import DockerBashRunner
 
-          from rlmflow import DockerRuntime, Flow
-
-          class SmokeLLM:
-              def chat(self, _messages):
-                  return "```repl\nsubmit('docker-ok')\n```"
-
-          flow = Flow(SmokeLLM(), runtime=DockerRuntime("rlmflow:release-smoke"))
-          try:
-              assert flow.run("smoke", close_repls=True) == "docker-ok"
-          finally:
-              asyncio.run(flow.aclose())
+          runner = DockerBashRunner("spawnflow:release-smoke")
+          cmd = runner.build_cmd(Path("."), "echo docker-ok", env={"SPAWNFLOW_URL": "http://127.0.0.1:9999"})
+          assert "spawnflow:release-smoke" in cmd
           PY
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3

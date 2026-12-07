@@ -1,4 +1,4 @@
-"""rlmflow: Tau-inspired, bash-native graph harness for self-replicating coding swarms."""
+"""spawnflow: bash-native graph runtime for self-replicating coding agents."""
 
 from .bash import BASH_TOOL, BashResult, BashRunner, DockerBashRunner, LocalBashRunner
 from .consumers import LiveTree, TraceLogger
@@ -8,6 +8,7 @@ from .hooks import (
     AutoResume,
     Budget,
     CadenceWake,
+    Compact,
     MaxAlive,
     MaxChildren,
     MaxDepth,
@@ -35,6 +36,7 @@ __all__ = [
     "BashRunner",
     "Budget",
     "CadenceWake",
+    "Compact",
     "DEFAULT_PROMPT",
     "DockerBashRunner",
     "Event",

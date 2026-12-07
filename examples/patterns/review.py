@@ -1,4 +1,4 @@
-"""Review loop: a root critiques an IDLE writer twice, waking it with `rlm send`.
+"""Review loop: a root critiques an IDLE writer twice, waking it with `spawnflow send`.
 
 Run:
     uv run python examples/patterns/review.py
@@ -10,15 +10,15 @@ import argparse
 import shutil
 from pathlib import Path
 
-from rlmflow import AgentProfile, Budget, Flow, Graph, MaxDepth
+from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
 TASK = """\
 1. Launch a writer agent:
-   `rlm spawn --profile writer --name writer "Write a four-line poem about a lighthouse to poem.txt, then run rlm idle."`
-2. Run `rlm idle` to sleep until the writer finishes.
-3. Read `poem.txt`, then send the writer a concrete critique using `rlm send writer "<critique>"`
-   (which wakes the writer to revise `poem.txt`), then run `rlm idle` until it finishes.
-4. Do this critique-and-revise cycle TWICE, then run `rlm put poem/final "$(cat poem.txt)"` and `rlm idle`."""
+   `spawnflow spawn --profile writer --name writer "Write a four-line poem about a lighthouse to poem.txt, then run spawnflow idle."`
+2. Run `spawnflow idle` to sleep until the writer finishes.
+3. Read `poem.txt`, then send the writer a concrete critique using `spawnflow send writer "<critique>"`
+   (which wakes the writer to revise `poem.txt`), then run `spawnflow idle` until it finishes.
+4. Do this critique-and-revise cycle TWICE, then run `spawnflow put poem/final "$(cat poem.txt)"` and `spawnflow idle`."""
 
 
 def main() -> None:

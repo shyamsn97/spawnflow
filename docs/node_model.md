@@ -1,6 +1,6 @@
 # Graph & Storage
 
-`rlmflow` stores every run as a lock-free, content-addressed directory on disk (`ObjectStore`).
+`spawnflow` stores every run as a lock-free, content-addressed directory on disk (`ObjectStore`).
 
 ## Directory layout
 

@@ -3,7 +3,7 @@
 Each profile in `Flow(profiles={...})` is an `AgentProfile`:
 
 ```python
-from rlmflow import AgentProfile, DEFAULT_PROMPT, Flow
+from spawnflow import AgentProfile, DEFAULT_PROMPT, Flow
 
 reviewer_prompt = (
     DEFAULT_PROMPT
@@ -18,5 +18,5 @@ flow = Flow(
 )
 ```
 
-- If `system` is omitted, `AgentProfile` uses `DEFAULT_PROMPT` (which documents the `bash` tool, `rlm` CLI commands, and built-in `llm_query`).
+- If `system` is omitted, `AgentProfile` uses `DEFAULT_PROMPT` (which documents the `bash` tool, `spawnflow` CLI commands, and built-in `llm_query`).
 - You can also set per-profile `reasoning_effort`, `timeout`, or a custom `client` (`LLMClient`).

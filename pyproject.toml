@@ -3,16 +3,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "rlmflow"
-version = "0.9.0"
-description = "Graph-native, bash-native runtime for multi-agent systems."
+name = "spawnflow"
+version = "0.1.0"
+description = "Bash-native graph runtime for self-replicating coding agents."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [
     { name = "Shyam Sudhakaran", email = "shyamsnair@protonmail.com" },
 ]
-keywords = ["llm", "agent", "recursive", "graph", "bash", "multi-agent"]
+keywords = ["llm", "agent", "recursive", "graph", "bash", "multi-agent", "spawn"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -26,8 +26,7 @@ classifiers = [
 dependencies = []
 
 [project.scripts]
-rlm = "rlmflow.client:main"
-rlmflow = "rlmflow.client:main"
+spawnflow = "spawnflow.client:main"
 
 [project.optional-dependencies]
 openai = ["openai>=3.0"]
@@ -56,19 +55,19 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/shyamsn97/rlmflow"
-Repository = "https://github.com/shyamsn97/rlmflow"
-Issues = "https://github.com/shyamsn97/rlmflow/issues"
+Homepage = "https://github.com/shyamsn97/spawnflow"
+Repository = "https://github.com/shyamsn97/spawnflow"
+Issues = "https://github.com/shyamsn97/spawnflow/issues"
 
 [tool.hatch.build.targets.wheel]
-packages = ["rlmflow"]
+packages = ["spawnflow"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
 addopts = "-q --strict-markers"
 markers = [
-    "live: runs the real claude CLI and model APIs; skipped unless RLMFLOW_LIVE=1",
+    "live: runs the real claude CLI and model APIs; skipped unless SPAWNFLOW_LIVE=1",
 ]
 # ``pytest-timeout`` is listed in the ``dev`` optional dependencies. If a test
 # ever hangs (REPL stdio deadlock, runaway proxy loop), this caps the damage
@@ -77,7 +76,7 @@ timeout = 30
 timeout_method = "thread"
 
 [tool.coverage.run]
-source = ["rlmflow"]
+source = ["spawnflow"]
 omit = ["*/tests/*", "*/__pycache__/*"]
 
 [tool.coverage.report]

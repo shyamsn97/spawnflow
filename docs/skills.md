@@ -4,7 +4,7 @@ To give an agent domain instructions from a `SKILL.md` file (or any markdown pro
 
 ```python
 from pathlib import Path
-from rlmflow import AgentProfile, DEFAULT_PROMPT, Flow
+from spawnflow import AgentProfile, DEFAULT_PROMPT, Flow
 
 skill = Path("skills/triage/SKILL.md").read_text(encoding="utf-8")
 

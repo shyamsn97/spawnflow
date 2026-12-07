@@ -1,8 +1,9 @@
-"""Standalone stdlib-only `rlm` CLI client (copied verbatim into `.rlm/bin/rlm`)."""
+"""Standalone stdlib-only `spawnflow` CLI client (copied verbatim into `.spawnflow/bin/spawnflow`)."""
 
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
 import os
 import sys
@@ -13,13 +14,13 @@ from typing import Any
 
 
 def _request(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
-    base = os.environ.get("RLM_URL", "").rstrip("/")
+    base = os.environ.get("SPAWNFLOW_URL", "").rstrip("/")
     if not base:
-        print("error: RLM_URL is not set", file=sys.stderr)
+        print("error: SPAWNFLOW_URL is not set", file=sys.stderr)
         sys.exit(2)
     url = base + path
     headers = {"Accept": "application/json"}
-    agent_id = os.environ.get("RLM_AGENT_ID")
+    agent_id = os.environ.get("SPAWNFLOW_AGENT_ID")
     if agent_id:
         headers["X-RLM-Agent-Id"] = agent_id
     data: bytes | None = None
@@ -47,16 +48,25 @@ def _die_if_err(code: int, payload: Any) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="rlm")
+    p = argparse.ArgumentParser(prog="spawnflow")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    sub.add_parser("version", help="Print spawnflow version")
     sub.add_parser("idle", help="Transition to IDLE (0 tokens)")
 
-    sp = sub.add_parser("spawn", help="Spawn a child agent")
+    sp = sub.add_parser("spawn", help="Spawn a child agent (use --fork to share context zero-copy)")
     sp.add_argument("--profile", default=None)
     sp.add_argument("--name", default=None)
     sp.add_argument("--key", default=None)
     sp.add_argument("--workdir", default=None)
+    sp.add_argument(
+        "--fork", action="store_true", help="Clone current context zero-copy into child"
+    )
+    sp.add_argument(
+        "--shared-workdir",
+        action="store_true",
+        help="With --fork, share parent's workdir instead of copying it",
+    )
     sp.add_argument("task", nargs="+")
 
     sub.add_parser("status", help="List agents and their states")
@@ -100,6 +110,13 @@ def main(argv: list[str] | None = None) -> None:
 
     args = p.parse_args(argv)
 
+    if args.cmd == "version":
+        try:
+            print(importlib.metadata.version("spawnflow"))
+        except importlib.metadata.PackageNotFoundError:
+            print("0.0.0-dev")
+        return
+
     if args.cmd == "idle":
         code, res = _request("POST", "/idle", {})
         _die_if_err(code, res)
@@ -115,6 +132,8 @@ def main(argv: list[str] | None = None) -> None:
                 "name": args.name,
                 "key": args.key,
                 "workdir": args.workdir,
+                "fork": args.fork,
+                "shared_workdir": args.shared_workdir,
                 "task": " ".join(args.task),
             },
         )

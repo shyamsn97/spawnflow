@@ -13,7 +13,17 @@ from pathlib import Path
 from typing import Any
 
 SKIP_DIRS = frozenset(
-    {".rlm", ".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache"}
+    {
+        ".spawnflow",
+        ".rlm",
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+    }
 )
 MAX_FILE_BYTES = 1024 * 1024  # 1 MB per snapshotted file
 

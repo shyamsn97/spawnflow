@@ -159,15 +159,25 @@ class _Handler(BaseHTTPRequestHandler):
                         self._send(403, {"error": refused})
                         return
                 prof = flow.profiles[profile]
-                child = g.spawn(
-                    profile,
-                    task,
-                    name=body.get("name"),
-                    parent=parent,
-                    workdir=body.get("workdir"),
-                    key=body.get("key"),
-                    snapshot_workdir=prof.snapshot_workdir,
-                )
+                if body.get("fork") and parent is not None:
+                    child = parent.fork(
+                        name=body.get("name"),
+                        profile=profile,
+                        workdir=body.get("workdir"),
+                        key=body.get("key"),
+                        task=task,
+                        shared_workdir=bool(body.get("shared_workdir", False)),
+                    )
+                else:
+                    child = g.spawn(
+                        profile,
+                        task,
+                        name=body.get("name"),
+                        parent=parent,
+                        workdir=body.get("workdir"),
+                        key=body.get("key"),
+                        snapshot_workdir=prof.snapshot_workdir,
+                    )
                 self._send(200, {"id": child.id, "name": child.name, "profile": child.profile})
                 return
 

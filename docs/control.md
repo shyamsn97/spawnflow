@@ -11,7 +11,7 @@
 ## Limits & Budgets
 
 ```python
-from rlmflow import AgentProfile, Budget, Flow, MaxAlive, MaxChildren, MaxDepth
+from spawnflow import AgentProfile, Budget, Flow, MaxAlive, MaxChildren, MaxDepth
 
 flow = Flow(
     profiles={"worker": AgentProfile(model="gpt-5.4-mini")},
@@ -32,7 +32,7 @@ Any agent can be forked from its current head or any historical snapshot `sha`:
 ```python
 snap = agent.history[1]  # pick any earlier snapshot
 branch = agent.fork(at=snap.sha, name="branch_1", workdir="/tmp/branch_1")
-branch.inject("Take the left corridor instead, then `rlm idle`.")
+branch.inject("Take the left corridor instead, then `spawnflow idle`.")
 ```
 
 - **Zero-copy context**: the fork points at the exact same content-addressed message SHAs.
