@@ -71,8 +71,8 @@ jobs:
           python - <<'PY'
           from spawnflow.llm import AnthropicClient, OpenAIClient
 
-          OpenAIClient("test")
-          AnthropicClient("test")
+          OpenAIClient(api_key="test")
+          AnthropicClient(api_key="test")
           PY
 
   test:
