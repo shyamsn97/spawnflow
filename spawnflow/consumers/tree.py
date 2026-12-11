@@ -1,15 +1,13 @@
-"""Strictly read-only stream consumers (`LiveTree`, `TraceLogger`)."""
+"""Live terminal tree consumer (`LiveTree`)."""
 
 from __future__ import annotations
 
-import json
 import sys
 import time
 from contextlib import suppress
-from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
-from .graph import Agent, Event, Graph, NodeState
+from ..graph import Agent, Event, Graph, NodeState
 
 
 class LiveTree:
@@ -102,13 +100,14 @@ class LiveTree:
         from rich.tree import Tree
 
         def label(a: Agent) -> Any:
-            steps = sum(1 for s in a.history if s.op == "step")
             tok = a.usage.total_tokens
             cmd = self._active_cmd.get(a.id, "")
             suffix = f" · $ {cmd}" if cmd else ""
-            text = f"{a.name} ({a.profile}) · {steps} steps · {tok:,} tok{suffix}"
-            if a.state == NodeState.IDLE:
+            text = f"{a.name} ({a.profile}) · {a.steps} steps · {tok:,} tok{suffix}"
+            if a.state == NodeState.DONE:
                 return Text.assemble(("✓ ", "green"), (text, "green"))
+            if a.state == NodeState.IDLE:
+                return Text.assemble(("⏸ ", "yellow"), (text, "yellow"))
             if self.spinners:
                 return Spinner("dots", text=Text(text, style="cyan"))
             return Text.assemble(("• ", "cyan"), (text, "cyan"))
@@ -125,41 +124,6 @@ class LiveTree:
         return root
 
 
-class TraceLogger:
-    """Read-only consumer that logs every `Event` to a stream or JSONL file."""
-
-    def __init__(
-        self,
-        path: str | Path | None = None,
-        *,
-        stream: TextIO | None = None,
-        include_ephemeral: bool = False,
-    ) -> None:
-        self.path = Path(path) if path is not None else None
-        self.stream = stream
-        self.include_ephemeral = include_ephemeral
-        self._fp: TextIO | None = None
-        if self.path is not None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self._fp = self.path.open("a", encoding="utf-8")
-
-    def __call__(self, event: Event, g: Graph) -> None:
-        if event.ephemeral and not self.include_ephemeral:
-            return
-        if self._fp is not None:
-            self._fp.write(json.dumps(event.as_dict(), sort_keys=True) + "\n")
-            self._fp.flush()
-        if self.stream is not None:
-            who = g.agent(event.agent_id).name if event.agent_id else "host"
-            self.stream.write(f"[{event.seq}] {event.kind:8s} {who} {event.data}\n")
-            self.stream.flush()
-
-    def close(self) -> None:
-        if self._fp is not None:
-            self._fp.close()
-            self._fp = None
-
-
 def _rich_importable() -> bool:
     try:
         import rich  # noqa: F401
@@ -167,6 +131,3 @@ def _rich_importable() -> bool:
         return True
     except ImportError:
         return False
-
-
-__all__ = ["LiveTree", "TraceLogger"]

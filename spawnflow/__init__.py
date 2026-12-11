@@ -1,9 +1,37 @@
 """spawnflow: bash-native graph runtime for self-replicating coding agents."""
 
-from .bash import BASH_TOOL, BashResult, BashRunner, DockerBashRunner, LocalBashRunner
-from .consumers import LiveTree, TraceLogger
+from .consumers import LiveTree, TraceLogger, graph_svg, render_gif, step_svg, timeline
 from .flow import DEFAULT_PROMPT, AgentProfile, Flow, Until
-from .graph import Agent, Event, Graph, Message, NodeState, Snapshot, Usage, Watch
+from .graph import (
+    Agent,
+    Event,
+    Graph,
+    Message,
+    Node,
+    NodeState,
+    ObjectStore,
+    Snapshot,
+    Usage,
+    Watch,
+)
+from .harness import (
+    ACPHarness,
+    AnthropicClient,
+    BadRequestError,
+    BashHarness,
+    BashResult,
+    BashRunner,
+    ClaudeCodeHarness,
+    CodexHarness,
+    DockerBashRunner,
+    Harness,
+    LLMClient,
+    LLMResponse,
+    LocalBashRunner,
+    OpenAIClient,
+    TurnContext,
+    TurnResult,
+)
 from .hooks import (
     AutoResume,
     Budget,
@@ -15,33 +43,32 @@ from .hooks import (
     Stop,
     WatchWake,
 )
-from .llm import (
-    AnthropicClient,
-    BadRequestError,
-    LLMClient,
-    LLMResponse,
-    OpenAIClient,
-    build_client,
-)
-from .store import ObjectStore
+from .server import Server
+from .skills import Skill, bundled_skill_dir, discover_skills, format_skills_prompt, parse_skill
+from .stream import Stream
+from .worker import Worker
 
 __all__ = [
+    "ACPHarness",
     "Agent",
     "AgentProfile",
     "AnthropicClient",
     "AutoResume",
-    "BASH_TOOL",
     "BadRequestError",
+    "BashHarness",
     "BashResult",
     "BashRunner",
     "Budget",
     "CadenceWake",
+    "ClaudeCodeHarness",
+    "CodexHarness",
     "Compact",
     "DEFAULT_PROMPT",
     "DockerBashRunner",
     "Event",
     "Flow",
     "Graph",
+    "Harness",
     "LLMClient",
     "LLMResponse",
     "LiveTree",
@@ -50,15 +77,29 @@ __all__ = [
     "MaxChildren",
     "MaxDepth",
     "Message",
+    "Node",
     "NodeState",
     "ObjectStore",
     "OpenAIClient",
+    "Server",
+    "Skill",
     "Snapshot",
     "Stop",
+    "Stream",
     "TraceLogger",
+    "TurnContext",
+    "TurnResult",
     "Until",
     "Usage",
     "Watch",
     "WatchWake",
-    "build_client",
+    "Worker",
+    "bundled_skill_dir",
+    "discover_skills",
+    "format_skills_prompt",
+    "graph_svg",
+    "parse_skill",
+    "render_gif",
+    "step_svg",
+    "timeline",
 ]

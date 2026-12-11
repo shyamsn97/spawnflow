@@ -1,32 +1,37 @@
-"""Tau-style `Flow` driver, `AgentProfile`, and 2-state (`RUNNING <-> IDLE`) execution loop."""
+"""Tau-style `Flow` facade: boots an embedded `Server` + local `Worker`s (all through one pathway)."""
 
 from __future__ import annotations
 
 import asyncio
-import time
-from collections.abc import AsyncIterator, Callable, Iterable
+import os
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Literal
 
-from .bash import BASH_TOOL, BashRunner, LocalBashRunner, ensure_cli_shim
-from .bridge import Bridge
-from .graph import Agent, Event, Graph, Message, NodeState, _store_message
+from .graph import Agent, Event, Graph, Message, NodeState
+from .harness.base import Harness
+from .harness.bash import BashRunner, LocalBashRunner
+from .harness.bash_llm import BashHarness
+from .harness.llm import LLMClient, build_client
 from .hooks import Stop, WatchWake
-from .llm import BadRequestError, LLMClient, LLMResponse, build_client
+from .server import Server
+from .skills import discover_skills, format_skills_prompt
 from .stream import Stream
+from .worker import Worker
 
 Until = Literal["done", "step", "idle"] | Callable[[Event], bool]
 
 DEFAULT_PROMPT = """\
 You are an autonomous coding agent with a single tool: `bash`.
 Every turn MUST invoke `bash`. Keep calling `bash` across turns until your task is completely finished and verified.
-ONLY run `spawnflow idle` when you have completely finished your task (e.g. written all required output files) OR after spawning child agents to wait for them — NEVER append `spawnflow idle` to an exploratory command.
+ONLY run `spawnflow done` when your task is completely finished (terminal), OR `spawnflow idle` when pausing at 0 tokens to wait for messages/watches — NEVER append `spawnflow idle` or `spawnflow done` to an exploratory command.
 
 Available `spawnflow` commands inside bash:
-- `spawnflow idle` — transition to IDLE (0 tokens) ONLY when finished or waiting on spawned children/peers
+- `spawnflow done` — mark yourself DONE permanently when your task is completely finished
+- `spawnflow idle` — pause in IDLE (0 tokens) while waiting for messages (`send`), watched KV writes (`watch`), or timers
 - `spawnflow spawn [--fork] [--shared-workdir] [--key K] [--profile P] <task>` — spawn a child agent (idempotent on --key; add --fork to clone your current context zero-copy)
 - `spawnflow status` — list all agents (id, name, profile, state, workdir)
 - `spawnflow send <id|name> <msg>` — wake/message a specific agent
@@ -40,20 +45,28 @@ Store code and artifacts in files in your workspace, and share findings/claims v
 For large semantic tasks (classifying or extracting across many lines/chunks), batch chunks into parallel `spawnflow call llm_query -` calls from Python/bash rather than writing brittle keyword heuristics.
 """
 
-NO_BASH_NUDGE = "[error: no bash tool call — run `bash` to keep working, or run `spawnflow idle` when finished/waiting]"
-MAX_NO_BASH_STREAK = 3
-
 
 @dataclass(frozen=True)
 class AgentProfile:
-    """Blueprint / driver configuration for a class of agents."""
+    """Blueprint / harness configuration for a class of agents."""
 
-    model: str
+    model: str = ""
     system: str = DEFAULT_PROMPT
     reasoning_effort: str | None = None
     snapshot_workdir: bool = False
     require_bash: bool = True
     client: LLMClient | None = None
+    harness: Harness | None = None
+    skills: Sequence[str | Path] = ()
+
+    def system_prompt(self) -> str:
+        """System prompt with progressive-disclosure `<available_skills>` catalog appended if configured."""
+        if not self.skills:
+            return self.system
+        discovered = discover_skills(self.skills)
+        if not discovered:
+            return self.system
+        return f"{self.system.rstrip()}\n\n{format_skills_prompt(discovered)}"
 
 
 def _boundary(until: Until) -> Callable[[Event], bool] | None:
@@ -71,7 +84,7 @@ def _boundary(until: Until) -> Callable[[Event], bool] | None:
 
 
 class Flow:
-    """Live frontier executor: `stream(g)` is the core loop; `arun`/`run` drain it."""
+    """Live frontier executor: boots an embedded `Server` + local `Worker`s via one pathway."""
 
     def __init__(
         self,
@@ -95,10 +108,25 @@ class Flow:
         self.concurrency = max(1, int(concurrency))
 
         self._streams: dict[str, Stream] = {}
+        self._servers: dict[str, Server] = {}
         self._event_graphs: dict[int, Graph] = {}
         self._owned_clients: dict[tuple[str, str | None], LLMClient] = {}
-        self._idle_requested: set[str] = set()
-        self._no_bash_streak: dict[str, int] = {}
+        self._harnesses: dict[str, Harness] = self._build_harnesses()
+
+    def _build_harnesses(self) -> dict[str, Harness]:
+        out: dict[str, Harness] = {}
+        for name, prof in self.profiles.items():
+            if prof.harness is not None:
+                out[name] = prof.harness
+            else:
+                out[name] = BashHarness(
+                    model=prof.model,
+                    reasoning_effort=prof.reasoning_effort,
+                    require_bash=prof.require_bash,
+                    client=prof.client or self.llm,
+                    runner=self.runner,
+                )
+        return out
 
     # ---- client lifecycle ----
 
@@ -111,12 +139,22 @@ class Flow:
     ) -> str:
         """One-shot sub-LLM call (no conversation history). Useful for parallel chunk classification/extraction."""
         default_prof = next(iter(self.profiles.values()))
-        target_model = model or default_prof.model
+        target_model = (
+            model
+            or default_prof.model
+            or str(getattr(default_prof.harness, "model", "") or "")
+            or os.environ.get("ANTHROPIC_MODEL")
+            or os.environ.get("OPENAI_MODEL")
+            or ""
+        )
+        if not target_model and self.llm is None and default_prof.client is None:
+            raise ValueError(
+                "llm_query requires a model (set AgentProfile.model, harness.model, or pass model=...)"
+            )
         prof = (
             default_prof if target_model == default_prof.model else AgentProfile(model=target_model)
         )
         client = self._client_for(prof)
-        # Use any active graph's store (only needed if store is touched; messages have no blobs)
         active_stream = next(iter(self._streams.values()), None)
         store = active_stream.g.store if active_stream is not None else None
         resp = await client.complete(
@@ -146,8 +184,10 @@ class Flow:
         clients = list(self._owned_clients.values())
         self._owned_clients.clear()
         for c in clients:
-            aclose = getattr(c, "aclose", None)
-            if aclose is not None:
+            if (aclose := getattr(c, "aclose", None)) is not None:
+                await aclose()
+        for h in self._harnesses.values():
+            if (aclose := getattr(h, "aclose", None)) is not None:
                 await aclose()
 
     # ---- live control helpers ----
@@ -219,12 +259,12 @@ class Flow:
         s = self._stream(g)
         if s is not None:
             await s.cancel([a.id for a in targets])
+        srv = self._servers.get(g.id)
         for a in targets:
+            if srv is not None:
+                srv.release_agent(a.id)
             if a.state != NodeState.IDLE:
                 a.set_idle(reason=reason)
-
-    def _request_idle(self, agent_id: str) -> None:
-        self._idle_requested.add(agent_id)
 
     def _before_launch(self, g: Graph, parent: Agent, task: str, profile: str) -> str | None:
         s = self._stream(g)
@@ -236,11 +276,7 @@ class Flow:
                 return str(refused)
         return None
 
-    # ---- core Tau driver loop ----
-
-    def _check_can_stream(self, g: Graph) -> None:
-        if g.id in self._streams:
-            raise RuntimeError(f"graph {g.dir} is already streaming on this Flow")
+    # ---- core Tau driver loop (via Server + Worker) ----
 
     async def stream(
         self,
@@ -248,145 +284,117 @@ class Flow:
         *,
         until: Until = "done",
         hooks: Iterable[Any] = (),
+        host: str | None = None,
     ) -> AsyncIterator[Event]:
-        self._check_can_stream(g)
+        """Yield each `Event` as it lands until `until` matches or the `RUNNING` frontier is empty."""
+        if g.id in self._streams:
+            raise RuntimeError(f"graph {g.dir} is already streaming on this Flow")
         stop_at = _boundary(until)
-        all_hooks = [*self.hooks, *hooks]
-        if not any(isinstance(h, WatchWake) for h in all_hooks):
-            all_hooks.append(WatchWake())
+        active_hooks = [*self.hooks, *hooks]
+        if not any(isinstance(h, WatchWake) for h in active_hooks):
+            active_hooks.append(WatchWake())
+        stream = Stream(g, active_hooks)
+        bind_host = host or getattr(self.runner, "bridge_host", "127.0.0.1")
 
-        stream = self._streams[g.id] = Stream(g, all_hooks)
-        bin_dir = ensure_cli_shim(g.dir / ".spawnflow" / "bin")
-        bridge_host = getattr(self.runner, "bridge_host", "127.0.0.1")
-        try:
-            async with self._live(stream, bridge_host=bridge_host) as bridge:
-                while True:
-                    stream.mark_seen()
-                    await self._run_due(stream)
-                    stream.reap()
+        async with self._live(stream, host=bind_host) as worker:
+            while True:
+                stream.mark_seen()
+                await self._run_due(stream)
+                stream.reap()
 
-                    if stream.landed:
-                        stop = False
-                        for event in stream.drain():
-                            self._event_graphs[id(event)] = g
-                            try:
-                                if not event.ephemeral:
-                                    await self._after_event(stream, event)
-                                yield event
-                                stop = stop or (stop_at is not None and stop_at(event))
-                            finally:
-                                self._event_graphs.pop(id(event), None)
-                        if stop:
+                for ev in stream.drain():
+                    self._event_graphs[id(ev)] = g
+                    try:
+                        await self._after_event(stream, ev)
+                        yield ev
+                        if stop_at is not None and stop_at(ev):
                             return
-                        continue
+                    finally:
+                        self._event_graphs.pop(id(ev), None)
 
-                    for agent in g.agents(state=NodeState.RUNNING):
-                        if agent.id in stream.tasks or len(stream.tasks) >= self.concurrency:
-                            continue
-                        if await self._before_step(stream, agent):
-                            self._start_step(stream, agent, bridge.url, bin_dir)
-
-                    if stream.landed:
+                for agent in g.agents(state=NodeState.RUNNING):
+                    if len(stream.tasks) >= self.concurrency:
+                        break
+                    if agent.id in stream.tasks:
                         continue
-                    if not stream.tasks:
-                        return
-                    await stream.wait_for_change()
-        finally:
-            del self._streams[g.id]
+                    if not await self._before_step(stream, agent):
+                        continue
+                    task = asyncio.create_task(worker.run_one(agent_id=agent.id))
+                    task.add_done_callback(lambda _t: stream.wake())
+                    stream.tasks[agent.id] = task
+
+                if stream.landed or stream.due:
+                    continue
+                if not stream.tasks and not g.agents(state=NodeState.RUNNING):
+                    return
+                await stream.wait_for_change()
 
     @asynccontextmanager
-    async def _live(self, stream: Stream, *, bridge_host: str) -> AsyncIterator[Bridge]:
+    async def _live(self, stream: Stream, *, host: str) -> AsyncIterator[Worker]:
         g = stream.g
-        errors: list[BaseException] = []
-        failing = True
-        g._event_listener = stream.push
+        self._streams[g.id] = stream
+        srv = Server(g, flow=self, loop=stream.loop, host=host, port=0)
+        self._servers[g.id] = srv
+
+        def _on_event(ev: Event) -> None:
+            srv.broadcast_event(ev)
+            stream.push(ev)
+
+        g._event_listener = _on_event
+        srv.start()
+        worker = Worker(srv.url, self._harnesses, concurrency=self.concurrency)
         try:
-            async with Bridge(g, self, host=bridge_host) as bridge:
-                for hook in list(stream.hooks):
-                    stream.started_hooks.append(hook)
-                    if (start := getattr(hook, "start", None)) is not None:
-                        start(self, g)
-                yield bridge
-                failing = False
+            for hook in list(stream.hooks):
+                if (start := getattr(hook, "start", None)) is not None:
+                    res = start(self, g)
+                    if isawaitable(res):
+                        await res
+                stream.started_hooks.append(hook)
+            yield worker
         finally:
-            try:
-                stream.close_timers()
-                await stream.cancel(list(stream.tasks))
-                for event in stream.drain():
-                    if not event.ephemeral:
-                        self._event_graphs[id(event)] = g
-                        try:
-                            await self._after_event(stream, event)
-                        except Exception as err:  # noqa: BLE001
-                            errors.append(err)
-                            break
-                        finally:
-                            self._event_graphs.pop(id(event), None)
-            finally:
-                for hook in reversed(list(stream.started_hooks)):
-                    if (end := getattr(hook, "end", None)) is not None:
-                        try:
-                            end(self, g)
-                        except Exception as err:  # noqa: BLE001
-                            errors.append(err)
-                g._event_listener = None
+            stream.close_timers()
+            await stream.cancel(list(stream.tasks))
+            for hook in list(stream.started_hooks):
+                if (end := getattr(hook, "end", None)) is not None:
+                    res = end(self, g)
+                    if isawaitable(res):
+                        await res
+            stream.started_hooks.clear()
+            g._event_listener = None
+            srv.close()
+            self._servers.pop(g.id, None)
+            self._streams.pop(g.id, None)
+            if not self._streams:
                 await self._close_clients()
-        if errors and not failing:
-            raise errors[0]
 
     async def _run_due(self, stream: Stream) -> None:
         while stream.due:
-            fn = stream.due.popleft()
-            res = fn()
+            res = stream.due.popleft()()
             if isawaitable(res):
                 await res
 
     async def _after_event(self, stream: Stream, event: Event) -> None:
-        # Built-in parent wake when a child enters IDLE
-        if (
-            event.kind == "state"
-            and event.agent_id is not None
-            and event.data.get("state") == str(NodeState.IDLE)
-        ):
-            child = stream.g.agent(event.agent_id)
-            if child.parent_id is not None:
-                parent = stream.g.agent(child.parent_id)
-                if parent.state == NodeState.IDLE:
-                    parent.inject(
-                        f"[idle: child {child.name} ({child.id}) finished — check workspace or `spawnflow list`]",
-                        from_agent_id=child.id,
-                        reason="child_idle",
-                    )
-
         for hook in list(stream.hooks):
-            fn = getattr(hook, "after_event", None)
-            if fn is not None:
-                res = fn(self, event)
+            after = getattr(hook, "after_event", None)
+            if after is not None:
+                res = after(self, event)
                 if isawaitable(res):
                     await res
 
     async def _before_step(self, stream: Stream, agent: Agent) -> bool:
-        notes: list[str] = []
         for hook in list(stream.hooks):
             ask = getattr(hook, "before_step", None)
-            decision = ask(self, agent) if ask is not None else None
-            if isawaitable(decision):
-                decision = await decision
-            if isinstance(decision, Stop):
-                agent.set_idle(reason=decision.reason)
+            if ask is None:
+                continue
+            verdict = ask(self, agent)
+            if isawaitable(verdict):
+                verdict = await verdict
+            if isinstance(verdict, Stop):
+                agent.set_idle(reason=verdict.reason)
                 return False
-            if isinstance(decision, str) and decision:
-                notes.append(decision)
-        for note in notes:
-            agent.inject(note, reason="hook")
-        return True
-
-    def _start_step(self, stream: Stream, agent: Agent, bridge_url: str, bin_dir: Path) -> None:
-        task = asyncio.create_task(self._step(stream.g, agent, bridge_url, bin_dir))
-        task.add_done_callback(lambda _t: stream.wake())
-        stream.tasks[agent.id] = task
-
-    # ---- convenience runners ----
+            if isinstance(verdict, str) and verdict:
+                agent.inject(verdict, reason="hook")
+        return agent.state == NodeState.RUNNING
 
     async def arun(
         self,
@@ -395,15 +403,14 @@ class Flow:
         hooks: Iterable[Any] = (),
         consumers: Iterable[Any] = (),
     ) -> Graph:
-        consumer_list = list(consumers)
+        """Drive `g` until quiescence, fanning events out to read-only `consumers`."""
+        cons = list(consumers)
         try:
-            async for event in self.stream(g, hooks=hooks):
-                for c in consumer_list:
-                    res = c(event, g)
-                    if isawaitable(res):
-                        await res
+            async for ev in self.stream(g, hooks=hooks):
+                for c in cons:
+                    c(ev, g)
         finally:
-            for c in consumer_list:
+            for c in cons:
                 if (close := getattr(c, "close", None)) is not None:
                     close()
         return g
@@ -415,274 +422,5 @@ class Flow:
         hooks: Iterable[Any] = (),
         consumers: Iterable[Any] = (),
     ) -> Graph:
+        """Synchronous convenience wrapper around `arun()`."""
         return asyncio.run(self.arun(g, hooks=hooks, consumers=consumers))
-
-    # ---- single agent step (atomic commit boundary) ----
-
-    def _meter_line(self, g: Graph, agent: Agent) -> str:
-        steps = sum(1 for s in agent.history if s.op == "step") + 1
-        u = agent.usage
-        parts = [f"turn {steps}", f"{u.total_tokens:,} tok"]
-        for w in agent.watches:
-            unread = g.unread_count(agent.id, w.prefix)
-            if unread:
-                parts.append(f"{w.prefix or 'kv'}: {unread} new")
-        kids = agent.children()
-        if kids:
-            running_k = sum(1 for c in kids if c.state == NodeState.RUNNING)
-            idle_k = len(kids) - running_k
-            parts.append(f"children: {running_k} running, {idle_k} idle")
-        return f"[{' | '.join(parts)}]"
-
-    async def _complete_with_recovery(
-        self,
-        client: LLMClient,
-        profile: AgentProfile,
-        g: Graph,
-        agent: Agent,
-        msgs: list[Message],
-    ) -> LLMResponse:
-        for attempt in range(3):
-            try:
-                resp = await client.complete(
-                    profile.model,
-                    profile.system,
-                    msgs,
-                    [BASH_TOOL],
-                    store=g.store,
-                )
-            except BadRequestError:
-                agent.strip_reasoning()
-                msgs = agent.messages()
-                resp = await client.complete(
-                    profile.model,
-                    profile.system,
-                    msgs,
-                    [BASH_TOOL],
-                    store=g.store,
-                )
-            if resp.text.strip() or resp.calls or resp.incomplete or attempt == 2:
-                return resp
-        return resp
-
-    async def _step(self, g: Graph, agent: Agent, bridge_url: str, bin_dir: Path) -> None:
-        profile = self.profiles[agent.profile]
-        client = self._client_for(profile)
-
-        g._emit("step_start", agent_id=agent.id, ephemeral=True)
-
-        step_start_ts = time.time()
-        base_head_sha = agent.head.sha
-        msgs = agent.messages()
-        meter = self._meter_line(g, agent)
-        msgs_with_meter = [
-            *msgs,
-            Message(sha="", role="user", text=meter),
-        ]
-
-        resp = await self._complete_with_recovery(client, profile, g, agent, msgs_with_meter)
-        calls = resp.calls
-
-        # Truncated response with no tool call -> inject continuation note
-        if resp.incomplete and not calls:
-            a_sha = _store_message(
-                g.store,
-                "assistant",
-                resp.text,
-                reasoning_items=resp.reasoning_items,
-                usage=resp.usage,
-            )
-            u_sha = _store_message(
-                g.store,
-                "user",
-                "[response truncated — continue with a bash tool call]",
-            )
-            head = agent.head
-            agent._commit(
-                op="step",
-                state=NodeState.RUNNING,
-                message_shas=[*head.message_shas, a_sha, u_sha],
-                usage=resp.usage,
-                tree_sha=head.tree_sha,
-                event_kind="step",
-                event_data={"incomplete": True, "usage": resp.usage.as_dict()},
-            )
-            return
-
-        # Plain text reply with NO bash call
-        if not calls:
-            a_sha = _store_message(
-                g.store,
-                "assistant",
-                resp.text,
-                reasoning_items=resp.reasoning_items,
-                usage=resp.usage,
-            )
-            if not profile.require_bash:
-                head = agent.head
-                agent._commit(
-                    op="step",
-                    state=NodeState.IDLE,
-                    message_shas=[*head.message_shas, a_sha],
-                    usage=resp.usage,
-                    tree_sha=head.tree_sha,
-                    event_kind="step",
-                    event_data={"text": resp.text[:200], "usage": resp.usage.as_dict()},
-                )
-                g._emit(
-                    "state",
-                    agent_id=agent.id,
-                    sha=agent.head.sha,
-                    data={"state": str(NodeState.IDLE), "reason": "idle"},
-                )
-                return
-
-            streak = self._no_bash_streak.get(agent.id, 0) + 1
-            self._no_bash_streak[agent.id] = streak
-            head = agent.head
-            if streak >= MAX_NO_BASH_STREAK:
-                self._no_bash_streak[agent.id] = 0
-                agent._commit(
-                    op="step",
-                    state=NodeState.IDLE,
-                    message_shas=[*head.message_shas, a_sha],
-                    usage=resp.usage,
-                    tree_sha=head.tree_sha,
-                    event_kind="step",
-                    event_data={"text": resp.text[:200], "usage": resp.usage.as_dict()},
-                )
-                g._emit(
-                    "state",
-                    agent_id=agent.id,
-                    sha=agent.head.sha,
-                    data={"state": str(NodeState.IDLE), "reason": "no_bash_limit"},
-                )
-                return
-
-            nudge_sha = _store_message(g.store, "user", NO_BASH_NUDGE)
-            agent._commit(
-                op="step",
-                state=NodeState.RUNNING,
-                message_shas=[*head.message_shas, a_sha, nudge_sha],
-                usage=resp.usage,
-                tree_sha=head.tree_sha,
-                event_kind="step",
-                event_data={"no_bash": True, "usage": resp.usage.as_dict()},
-            )
-            return
-
-        # Normal bash tool call(s)
-        self._no_bash_streak[agent.id] = 0
-        self._idle_requested.discard(agent.id)
-
-        tool_outputs: list[tuple[str, str]] = []
-        env = {
-            "SPAWNFLOW_URL": bridge_url,
-            "SPAWNFLOW_AGENT_ID": agent.id,
-            "SPAWNFLOW_GRAPH_DIR": str(g.dir),
-        }
-
-        for tc in calls:
-            tc_id = str(tc.get("id", "call_0"))
-            if tc.get("invalid"):
-                tool_outputs.append((tc_id, f"[invalid bash tool call: {tc['invalid']}]"))
-                continue
-            cmd = str(tc.get("command", ""))
-            timeout = float(tc["timeout"]) if tc.get("timeout") is not None else 120.0
-            g._emit(
-                "tool_start",
-                agent_id=agent.id,
-                data={"command": cmd},
-                ephemeral=True,
-            )
-            res = await self.runner.run(
-                agent.workdir,
-                cmd,
-                timeout=timeout,
-                env=env,
-                bin_dir=bin_dir,
-            )
-            out_text = res.output
-            if res.exit_code != 0:
-                out_text = f"{out_text}\n[exit code: {res.exit_code}]".lstrip()
-            tool_outputs.append((tc_id, out_text))
-
-        # Atomic commit: (assistant_msg, all tool_outputs) land together
-        a_sha = _store_message(
-            g.store,
-            "assistant",
-            resp.text,
-            tool_calls=calls,
-            reasoning_items=resp.reasoning_items,
-            usage=resp.usage,
-        )
-        t_shas = [
-            _store_message(g.store, "tool", out_text, call_id=tc_id)
-            for tc_id, out_text in tool_outputs
-        ]
-
-        # Re-read latest head (preserving any rlm drop/replace or incoming messages during bash)
-        latest_head = agent.head
-        tree_sha = (
-            g.store.snapshot_dir(agent.workdir)
-            if profile.snapshot_workdir
-            else latest_head.tree_sha
-        )
-
-        # Check if agent called `rlm idle` during bash (and no new message/watched update arrived)
-        wants_idle = agent.id in self._idle_requested
-        self._idle_requested.discard(agent.id)
-        had_incoming_msg = latest_head.sha != base_head_sha and latest_head.op in (
-            "send",
-            "inject",
-            "watch_wake",
-        )
-        had_watched_update = False
-        if wants_idle and not had_incoming_msg and agent.watches:
-            for w in agent.watches:
-                for entry in g.store.list_kv(w.prefix, after_ts=step_start_ts):
-                    if entry.get("author") != agent.id and w.matches(
-                        str(entry.get("key", "")), str(entry.get("value", ""))
-                    ):
-                        had_watched_update = True
-                        break
-                if had_watched_update:
-                    break
-        had_child_idle = (
-            wants_idle
-            and not had_incoming_msg
-            and any(
-                c.state == NodeState.IDLE and c.head.ts >= step_start_ts for c in agent.children()
-            )
-        )
-        next_state = (
-            NodeState.IDLE
-            if (
-                wants_idle
-                and not had_incoming_msg
-                and not had_watched_update
-                and not had_child_idle
-            )
-            else NodeState.RUNNING
-        )
-
-        snap = agent._commit(
-            op="step",
-            state=next_state,
-            message_shas=[*latest_head.message_shas, a_sha, *t_shas],
-            usage=resp.usage,
-            tree_sha=tree_sha,
-            event_kind="step",
-            event_data={
-                "tool_calls": [str(tc.get("command", ""))[:120] for tc in calls],
-                "usage": resp.usage.as_dict(),
-            },
-        )
-
-        if next_state == NodeState.IDLE:
-            g._emit(
-                "state",
-                agent_id=agent.id,
-                sha=snap.sha,
-                data={"state": str(NodeState.IDLE), "reason": "idle"},
-            )

@@ -14,17 +14,17 @@ import string
 import time
 from pathlib import Path
 
-from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
+from spawnflow import AgentProfile, Budget, ClaudeCodeHarness, Flow, Graph, MaxDepth
 
 TASK = (
     "There are {n} text files (`file_0000.txt` .. `file_{last:04d}.txt`) in `{haystack_dir}`. "
     "Exactly one line in one file matches `The magic number is <number>`.\n"
-    "1. Split the filenames into batches and spawn parallel `searcher` agents using:\n"
+    "1. Run `spawnflow watch answer/` first, then split the filenames into batches and spawn parallel `searcher` agents using:\n"
     '   `spawnflow spawn --profile searcher --key batch_N --name batch_N "Search file_0000.txt..file_0009.txt '
-    'in {haystack_dir} for `The magic number is <number>`. If found, run `spawnflow put answer/found <7-digit-number>`, then `spawnflow idle`."`\n'
+    'in {haystack_dir} for `The magic number is <number>`. If found, run `spawnflow put answer/found <7-digit-number>`, then `spawnflow done`."`\n'
     "2. After spawning all batches, run `spawnflow idle` to sleep at 0 tokens while searchers run.\n"
     "3. When woken, check `spawnflow list answer/` and `spawnflow get answer/found`. Once you have verified the "
-    "7-digit number, run `spawnflow put answer/final <number>` and `spawnflow idle`."
+    "7-digit number, run `spawnflow put answer/final <number>` and `spawnflow done`."
 )
 
 
@@ -54,6 +54,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--model", default="gpt-5.4-mini")
     p.add_argument("--worker-model", default="gpt-5.4-mini")
+    p.add_argument("--harness", choices=["bash", "claude"], default="bash")
     p.add_argument("--out-dir", default="examples/_runs/needle-filesystem")
     args = p.parse_args()
 
@@ -74,12 +75,19 @@ def main() -> None:
         workdir=haystack_dir,
     )
 
+    def _prof(model: str) -> AgentProfile:
+        if args.harness == "claude":
+            return AgentProfile(
+                harness=ClaudeCodeHarness(model=model, max_budget_usd=0.25, timeout=180.0)
+            )
+        return AgentProfile(model=model)
+
     flow = Flow(
         profiles={
-            "lead": AgentProfile(model=args.model),
-            "searcher": AgentProfile(model=args.worker_model),
+            "lead": _prof(args.model),
+            "searcher": _prof(args.worker_model),
         },
-        hooks=[MaxDepth(1), Budget(seconds=120)],
+        hooks=[MaxDepth(1), Budget(seconds=180)],
         concurrency=10,
     )
 

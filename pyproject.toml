@@ -26,7 +26,7 @@ classifiers = [
 dependencies = []
 
 [project.scripts]
-spawnflow = "spawnflow.client:main"
+spawnflow = "spawnflow.cli.main:main"
 
 [project.optional-dependencies]
 openai = ["openai>=3.0"]

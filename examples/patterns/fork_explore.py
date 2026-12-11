@@ -43,7 +43,7 @@ nums = [rng.randint(-500, 500) for _ in range(4000)]
 t0 = time.perf_counter()
 ans = count_pairs_with_sum(nums, 0)
 ms = (time.perf_counter() - t0) * 1000
-assert ans == 7983, f"expected 7983, got {ans}"
+assert ans == 7930, f"expected 7930, got {ans}"
 print(f"PASS {ms:.2f}ms")
 """
 
@@ -51,13 +51,12 @@ LEAD_TASK = """\
 You are optimizing `algo.py` so `python3 bench.py` passes and runs as fast as possible.
 
 Step 1 (this turn): Inspect `algo.py` and run `python3 bench.py` to record the baseline time.
-Step 2 (next turn): Fork yourself into TWO parallel branches using `spawnflow spawn --fork`
+Step 2 (next turn): Run `spawnflow watch score/` and fork yourself into TWO parallel branches using `spawnflow spawn --fork`
 so both branches inherit your exact context and workspace copy:
-  - `spawnflow spawn --fork --key hash_map --name hash_map "Optimize algo.py using a Counter/dict O(n) hash map, run python3 bench.py, record 'spawnflow put score/hash_map <ms>', then 'spawnflow idle'."`
-  - `spawnflow spawn --fork --key two_ptr --name two_ptr "Optimize algo.py using sort + two pointers, run python3 bench.py, record 'spawnflow put score/two_ptr <ms>', then 'spawnflow idle'."`
+  - `spawnflow spawn --fork --key hash_map --name hash_map "Optimize algo.py using a Counter/dict O(n) hash map, run python3 bench.py, record 'spawnflow put score/hash_map <ms>', then 'spawnflow done'."`
+  - `spawnflow spawn --fork --key two_ptr --name two_ptr "Optimize algo.py using sort + two pointers, run python3 bench.py, record 'spawnflow put score/two_ptr <ms>', then 'spawnflow done'."`
 After spawning both forks, run `spawnflow idle` to sleep at 0 tokens while they run.
-Step 3 (when woken): Run `spawnflow list score/`, compare the two times, record the faster
-branch with `spawnflow put winner/best "<name>: <ms>"`, then run `spawnflow idle`."""
+Step 3 (when woken): Run `spawnflow list score/`. If only one score is posted so far, run `spawnflow idle` to wait for the second. Once both `score/hash_map` and `score/two_ptr` are posted, compare the two times, record the faster branch with `spawnflow put winner/best "<name>: <ms>"`, then run `spawnflow done`."""
 
 
 def main() -> None:

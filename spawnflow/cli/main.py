@@ -1,4 +1,4 @@
-"""Standalone stdlib-only `spawnflow` CLI client (copied verbatim into `.spawnflow/bin/spawnflow`)."""
+"""Standalone stdlib-only `spawnflow` CLI client (installed into `<graph>/.bin/spawnflow`)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,22 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
+
+
+def _load_graph_cli() -> Any:
+    try:
+        from spawnflow.cli import graph as graph_cli
+
+        return graph_cli
+    except ImportError:
+        bundle = Path(__file__).resolve().parent / "_spawnflow"
+        if bundle.is_dir() and str(bundle) not in sys.path:
+            sys.path.insert(0, str(bundle))
+        from spawnflow.cli import graph as graph_cli
+
+        return graph_cli
 
 
 def _request(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
@@ -29,7 +44,7 @@ def _request(method: str, path: str, body: dict[str, Any] | None = None) -> tupl
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
+        with urllib.request.urlopen(req, timeout=900) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as err:
@@ -48,11 +63,25 @@ def _die_if_err(code: int, payload: Any) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "graph":
+        _load_graph_cli().main(raw_argv[1:])
+        return
+
     p = argparse.ArgumentParser(prog="spawnflow")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("version", help="Print spawnflow version")
-    sub.add_parser("idle", help="Transition to IDLE (0 tokens)")
+
+    sk = sub.add_parser(
+        "skill", help="Locate or print the bundled spawnflow Agent Skill (SKILL.md)"
+    )
+    sk.add_argument("action", choices=["path", "show"], default="path", nargs="?")
+
+    sub.add_parser("graph", help="Inspect a saved Graph directory on disk (read-only)")
+
+    sub.add_parser("idle", help="Pause in IDLE (0 tokens) waiting for messages/watches")
+    sub.add_parser("done", help="Mark this agent DONE permanently (terminal)")
 
     sp = sub.add_parser("spawn", help="Spawn a child agent (use --fork to share context zero-copy)")
     sp.add_argument("--profile", default=None)
@@ -108,6 +137,31 @@ def main(argv: list[str] | None = None) -> None:
     cl.add_argument("name")
     cl.add_argument("args", nargs="?", default="{}")
 
+    ex = sub.add_parser(
+        "exec", help="Run a bash command locally and record it as a graph Node on the server"
+    )
+    ex.add_argument("--no-snapshot", action="store_true", help="Skip snapshotting workdir")
+    ex.add_argument("command", nargs="+")
+
+    sv = sub.add_parser("serve", help="Run the standalone spawnflow HTTP + SSE coordinator server")
+    sv.add_argument("graph_dir", help="Path to the Graph directory on disk")
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8787)
+
+    wk = sub.add_parser("worker", help="Run a standalone spawnflow worker against a Server")
+    wk.add_argument(
+        "--server", required=True, help="Coordinator Server URL (e.g. http://host:8787)"
+    )
+    wk.add_argument("--profile", default="worker", help="Agent profile name to claim")
+    wk.add_argument(
+        "--harness",
+        choices=["bash", "claude", "codex"],
+        default="bash",
+        help="Harness implementation to run claimed turns",
+    )
+    wk.add_argument("--model", default="", help="Model name for the harness")
+    wk.add_argument("--concurrency", type=int, default=4)
+
     args = p.parse_args(argv)
 
     if args.cmd == "version":
@@ -117,10 +171,24 @@ def main(argv: list[str] | None = None) -> None:
             print("0.0.0-dev")
         return
 
+    if args.cmd == "skill":
+        skill_dir = Path(__file__).resolve().parent.parent / "skills" / "spawnflow"
+        if args.action == "show":
+            print((skill_dir / "SKILL.md").read_text(encoding="utf-8"))
+        else:
+            print(skill_dir)
+        return
+
     if args.cmd == "idle":
         code, res = _request("POST", "/idle", {})
         _die_if_err(code, res)
         print("IDLE")
+        return
+
+    if args.cmd == "done":
+        code, res = _request("POST", "/done", {})
+        _die_if_err(code, res)
+        print("DONE")
         return
 
     if args.cmd == "spawn":
@@ -184,8 +252,9 @@ def main(argv: list[str] | None = None) -> None:
         code, res = _request("GET", f"/list?{q}")
         _die_if_err(code, res)
         for e in res.get("entries", []):
-            preview = str(e.get("value", "")).replace("\n", " ")[:120]
-            print(f"{e['key']}\t{e.get('author') or 'host'}\t{preview}")
+            tag = "[NEW] " if e.get("new") else ""
+            preview = str(e.get("value", "")).splitlines()[0][:120] if e.get("value") else ""
+            print(f"{e['key']}\t{e.get('author') or 'host'}\t{tag}{preview}")
         return
 
     if args.cmd == "watch":
@@ -238,6 +307,77 @@ def main(argv: list[str] | None = None) -> None:
         _die_if_err(code, res)
         out = res.get("result")
         print(out if isinstance(out, str) else json.dumps(out))
+        return
+
+    if args.cmd == "exec":
+        import subprocess
+
+        cmd = sys.stdin.read() if args.command == ["-"] else " ".join(args.command)
+        proc = subprocess.run(
+            ["bash", "-lc", cmd],
+            capture_output=True,
+            text=True,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        payload_ex: dict[str, Any] = {"command": cmd, "output": out}
+        if args.no_snapshot:
+            payload_ex["snapshot"] = False
+        code, res = _request("POST", "/node", payload_ex)
+        _die_if_err(code, res)
+        if out:
+            print(out, end="" if out.endswith("\n") else "\n")
+        if proc.returncode != 0:
+            sys.exit(proc.returncode)
+        return
+
+    if args.cmd == "serve":
+        import signal
+        import time
+
+        from spawnflow.graph import Graph
+        from spawnflow.server import Server
+
+        g = Graph.open(args.graph_dir)
+        srv = Server(g, host=args.host, port=args.port).start()
+        print(f"spawnflow server listening on {srv.url} (graph: {g.dir})", flush=True)
+        stop = False
+
+        def _handle(_sig: int, _frame: Any) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _handle)
+        signal.signal(signal.SIGTERM, _handle)
+        try:
+            while not stop:
+                time.sleep(0.2)
+        finally:
+            srv.close()
+        return
+
+    if args.cmd == "worker":
+        import asyncio
+
+        from spawnflow.harness import BashHarness, ClaudeCodeHarness, CodexHarness
+        from spawnflow.worker import Worker
+
+        harness: Any
+        if args.harness == "claude":
+            harness = ClaudeCodeHarness(model=args.model or None)
+        elif args.harness == "codex":
+            harness = CodexHarness(model=args.model or None)
+        else:
+            harness = BashHarness(model=args.model)
+        worker = Worker(args.server, {args.profile: harness}, concurrency=args.concurrency)
+        print(
+            f"spawnflow worker {worker.worker_id} -> {worker.server_url} "
+            f"(profile={args.profile}, harness={args.harness})",
+            flush=True,
+        )
+        try:
+            asyncio.run(worker.serve_forever())
+        except KeyboardInterrupt:
+            pass
         return
 
 

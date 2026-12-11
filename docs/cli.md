@@ -21,6 +21,25 @@ Inside every agent's `bash` session, `spawnflow` puts the `spawnflow` CLI on `PA
 | `spawnflow tools`                                                                       | List available host Python tools and their signatures.                                                                                                                                          |
 | `spawnflow call <name> [json\|-]`                                                       | Invoke a host tool with JSON arguments (or `-` to read JSON from stdin). Built-in: `llm_query`.                                                                                                 |
 
+## Inspecting Saved Graphs (`spawnflow graph`)
+
+`spawnflow graph <dir> <subcommand>` opens a saved `Graph` directory **read-only** (`readonly=True`) — no live server or `SPAWNFLOW_URL` required, and portable across local, Docker, and Modal runners. Every subcommand supports `--json`.
+
+| Command | Description |
+| --- | --- |
+| `spawnflow graph <dir> tree` | Indented agent tree with state, steps, and token counts |
+| `spawnflow graph <dir> agents [--state S] [--top]` | TSV of agents (`id`, `name`, `profile`, `state`, `steps`, `tokens`, `cost`, `parent`) |
+| `spawnflow graph <dir> usage [agent]` | Token & USD cost summary (graph totals break out `extra` / `llm_query` when non-zero) |
+| `spawnflow graph <dir> kv [prefix] [--full]` | List shared KV entries with resolved author name and 120-char preview (`--full` for untruncated values) |
+| `spawnflow graph <dir> get <key>` | Print exact raw value of a KV entry (exit 1 if missing) |
+| `spawnflow graph <dir> history <agent> [--last N]` | Node timeline (`#idx`, `sha[:8]`, `op`, `state`, `msgs`, `tree[:8]`, `tokens`, `rel_time`) |
+| `spawnflow graph <dir> messages <agent> [--at SHA] [--last N] [--range A:B] [--role R] [--full] [--reasoning]` | Compact transcript view preserving original `[idx]` (`--at` accepts SHA prefixes, `head`, `root`, `head~N`, `<sha>~N`) |
+| `spawnflow graph <dir> events [--after SEQ] [--kind K] [--agent A] [--last N]` | Durable event journal with resolved agent names and graph-relative timestamps |
+| `spawnflow graph <dir> files <agent> [--at SHA] [-l]` | List workspace snapshot files (with byte sizes under `-l`) |
+| `spawnflow graph <dir> file <agent> <path> [--at SHA]` | Print exact file bytes from a snapshot |
+| `spawnflow graph <dir> diff <agent> [sha1] [sha2] [--stat] [-- <path>...]` | Unified diff (or `--stat`) between workspace snapshots (defaults to `root..head`) |
+| `spawnflow graph <dir> grep <pattern> [--agent A] [--in SOURCES] [-i] [-F] [--max N] [--all-history]` | Regex or `-F` literal scan across `messages`, `kv`, and `files` (default `--max 50`, exit 0 on match / 1 on none) |
+
 ## Example: parallel `llm_query` from Python in bash
 
 ```bash

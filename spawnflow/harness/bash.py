@@ -49,15 +49,37 @@ class BashRunner(Protocol):
     ) -> BashResult: ...
 
 
+def _sync_text_file(dst: Path, text: str, *, mode: int | None = None) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists() or dst.read_text(encoding="utf-8") != text:
+        dst.write_text(text, encoding="utf-8")
+        if mode is not None:
+            dst.chmod(mode)
+
+
 def ensure_cli_shim(bin_dir: Path) -> Path:
     """Create a portable, stdlib-only `spawnflow` executable (works locally, in Docker, and on Modal)."""
     bin_dir.mkdir(parents=True, exist_ok=True)
+    pkg_root = Path(__file__).resolve().parent.parent
+
     shim = bin_dir / "spawnflow"
-    client_src = (Path(__file__).resolve().parent / "client.py").read_text(encoding="utf-8")
-    script = "#!/usr/bin/env python3\n" + client_src
-    if not shim.exists() or shim.read_text(encoding="utf-8") != script:
-        shim.write_text(script, encoding="utf-8")
-        shim.chmod(0o755)
+    client_src = (pkg_root / "cli" / "main.py").read_text(encoding="utf-8")
+    _sync_text_file(shim, "#!/usr/bin/env python3\n" + client_src, mode=0o755)
+
+    # Bundle the stdlib-only graph package + graph CLI so `spawnflow graph` works
+    # even inside containers where `spawnflow` is not installed on sys.path.
+    bundle_pkg = bin_dir / "_spawnflow" / "spawnflow"
+    _sync_text_file(bundle_pkg / "__init__.py", '"""Bundled stdlib-only spawnflow shim."""\n')
+    _sync_text_file(bundle_pkg / "cli" / "__init__.py", "")
+    _sync_text_file(
+        bundle_pkg / "cli" / "graph.py",
+        (pkg_root / "cli" / "graph.py").read_text(encoding="utf-8"),
+    )
+    for mod in ("__init__.py", "store.py", "types.py", "graph.py", "agent.py"):
+        _sync_text_file(
+            bundle_pkg / "graph" / mod,
+            (pkg_root / "graph" / mod).read_text(encoding="utf-8"),
+        )
     return bin_dir
 
 

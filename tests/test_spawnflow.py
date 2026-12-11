@@ -11,10 +11,13 @@ from typing import Any
 import pytest
 
 from spawnflow import (
+    ACPHarness,
     AgentProfile,
     AutoResume,
     Budget,
     CadenceWake,
+    ClaudeCodeHarness,
+    CodexHarness,
     Compact,
     DockerBashRunner,
     Event,
@@ -31,6 +34,8 @@ from spawnflow import (
     TraceLogger,
     Usage,
     WatchWake,
+    bundled_skill_dir,
+    discover_skills,
 )
 
 
@@ -201,8 +206,8 @@ def test_kv_atomic_if_absent_append_and_watch_wake(tmp_path: Path) -> None:
     assert alice.state == NodeState.IDLE and bob.state == NodeState.IDLE
 
 
-def test_self_replication_idempotent_key_and_parent_wake(tmp_path: Path) -> None:
-    """Parent spawns child with --key (idempotent), sleeps IDLE, and auto-wakes when child goes IDLE."""
+def test_self_replication_idempotent_key_and_send_wake(tmp_path: Path) -> None:
+    """Agent spawns another with --key (idempotent), sleeps IDLE, and wakes via `spawnflow send`."""
     g = Graph.open(tmp_path / "run")
     lead = g.spawn("worker", name="lead", task="Lead task")
 
@@ -222,7 +227,7 @@ def test_self_replication_idempotent_key_and_parent_wake(tmp_path: Path) -> None
                 "spawnflow get child/out > /dev/null && spawnflow put lead/done yes && spawnflow idle"
             )
         child_turns += 1
-        return _bash("spawnflow put child/out 42 && spawnflow idle")
+        return _bash("spawnflow put child/out 42 && spawnflow send lead 'done' && spawnflow idle")
 
     flow = Flow(profiles={"worker": AgentProfile(model="scripted")}, llm=ScriptedLLM(handler))
     flow.run(g)
@@ -231,6 +236,103 @@ def test_self_replication_idempotent_key_and_parent_wake(tmp_path: Path) -> None
     assert lead_turns == 2
     assert child_turns == 1
     assert g.get("lead/done") == "yes"
+
+
+def test_commit_step_preserves_mid_step_messages(tmp_path: Path) -> None:
+    """Messages injected mid-step stay after the committed step and keep the agent RUNNING."""
+    g = Graph.open(tmp_path / "run")
+    a = g.spawn("worker", name="alice", task="Initial")
+    base_count = len(a.head.message_shas)
+
+    # Another agent sends a message while alice is mid-step
+    a.inject("urgent mail", reason="send")
+    assert len(a.head.message_shas) == base_count + 1
+
+    # Alice finishes her step and wants IDLE, but mid-step mail must keep her RUNNING
+    from spawnflow.graph import _store_message
+
+    a_sha = _store_message(g.store, "assistant", "finished turn 1")
+    a.commit_step([a_sha], base_msg_count=base_count, wants_idle=True)
+
+    assert a.state == NodeState.RUNNING
+    msgs = a.messages()
+    assert [m.role for m in msgs] == ["user", "assistant", "user"]
+    assert msgs[-1].text == "urgent mail"
+
+    # Next turn sees the mail and cleanly transitions to IDLE when no new mail arrives
+    base_count_2 = len(a.head.message_shas)
+    a_sha_2 = _store_message(g.store, "assistant", "handled urgent mail")
+    a.commit_step([a_sha_2], base_msg_count=base_count_2, wants_idle=True)
+    assert a.state == NodeState.IDLE
+    assert a.steps == 2
+
+
+def test_done_state_is_terminal_and_blocks_send_and_watch(tmp_path: Path) -> None:
+    """`spawnflow done` transitions to terminal DONE; send/watch cannot wake a DONE node."""
+    g = Graph.open(tmp_path / "run")
+    alice = g.spawn("worker", name="alice", task="Finish permanently")
+    bob = g.spawn("worker", name="bob", task="Try messaging alice")
+
+    def handler(msgs: list[Message], _n: int) -> LLMResponse:
+        if "Finish permanently" in msgs[0].text:
+            return _bash("spawnflow watch alerts/ && spawnflow put ready/alice 1 && spawnflow done")
+        return _bash(
+            "spawnflow put alerts/ping hi && (spawnflow send alice hi || true) && spawnflow done"
+        )
+
+    flow = Flow(profiles={"worker": AgentProfile(model="scripted")}, llm=ScriptedLLM(handler))
+    flow.run(g)
+
+    assert alice.state == NodeState.DONE
+    assert bob.state == NodeState.DONE
+    assert alice.steps == 1
+    assert len(alice.nodes) >= 2
+    assert g.agents(state=NodeState.DONE) == [alice, bob] or set(
+        a.id for a in g.agents(state=NodeState.DONE)
+    ) == {alice.id, bob.id}
+    with pytest.raises(ValueError, match="DONE"):
+        alice.inject("late message", reason="send")
+
+
+def test_kv_list_marks_new_entries_per_reader_and_auto_resume_breaker(tmp_path: Path) -> None:
+    """`g.list(prefix, reader=...)` flags unread posts with `new=True`; AutoResume breaks fast loops."""
+    g = Graph.open(tmp_path / "run")
+    a = g.spawn("worker", name="agent_0", task="Post")
+    b = g.spawn("worker", name="agent_1", task="Read")
+
+    g.put("forum/", "Title 1\nbody 1", author=a.id)
+    first_read = g.list("forum/", reader=b.id)
+    assert len(first_read) == 1 and first_read[0]["new"] is True
+
+    # Reading again with no new posts marks it seen
+    second_read = g.list("forum/", reader=b.id)
+    assert len(second_read) == 1 and second_read[0]["new"] is False
+
+    # A new post from agent_0 is flagged NEW for agent_1, while agent_0's own post is not NEW for agent_0
+    g.put("forum/", "Title 2\nbody 2", author=a.id)
+    third_read = g.list("forum/", reader=b.id)
+    assert [e["new"] for e in third_read] == [False, True]
+    own_read = g.list("forum/", reader=a.id)
+    assert [e["new"] for e in own_read] == [False, False]
+
+    # AutoResume fast-turn breaker stops a wedged agent after max_fast_turns
+    g2 = Graph.open(tmp_path / "run2")
+    w = g2.spawn("worker", name="wedged", task="Loop")
+    turns = 0
+
+    def fast_handler(_msgs: list[Message], _n: int) -> LLMResponse:
+        nonlocal turns
+        turns += 1
+        return _bash("spawnflow idle")
+
+    flow = Flow(
+        profiles={"worker": AgentProfile(model="scripted")},
+        llm=ScriptedLLM(fast_handler),
+        hooks=[AutoResume(max_fast_turns=3, fast_turn_seconds=60.0)],
+    )
+    flow.run(g2)
+    assert w.state == NodeState.IDLE
+    assert turns == 4  # initial + 3 fast resumes, then breaker stops it
 
 
 def test_hooks_max_depth_children_alive_budget_and_auto_resume(tmp_path: Path) -> None:
@@ -493,3 +595,400 @@ def test_compact_hook_summarizes_losslessly(tmp_path: Path) -> None:
     assert any(s.op == "compact" for s in root.history)
     # Compaction llm_query usage included in graph usage
     assert g.usage().input_tokens >= 40
+
+
+def test_skills_discovery_and_profile_injection(tmp_path: Path) -> None:
+    """`AgentProfile(skills=...)` discovers SKILL.md files and injects progressive-disclosure catalog."""
+    skills_dir = tmp_path / "my_skills"
+    s1 = skills_dir / "code-review"
+    s1.mkdir(parents=True)
+    (s1 / "SKILL.md").write_text(
+        "---\n"
+        "name: code-review\n"
+        "description: Review Python diffs for correctness and edge cases.\n"
+        "---\n\n"
+        "# Secret Body\n"
+        "SECRET_TOKEN_999\n",
+        encoding="utf-8",
+    )
+    s2 = tmp_path / "single" / "SKILL.md"
+    s2.parent.mkdir(parents=True)
+    s2.write_text(
+        "---\n"
+        "name: deploy\n"
+        "description: >\n"
+        "  Ship releases safely\n"
+        "  with rollback checks.\n"
+        "---\n\nBody.\n",
+        encoding="utf-8",
+    )
+
+    found = discover_skills([skills_dir, s2, s1])  # s1 duplicate should be deduplicated
+    assert [s.name for s in found] == ["code-review", "deploy"]
+    assert "rollback checks" in found[1].description
+
+    # Verify progressive disclosure: catalog in system prompt, NOT the secret body
+    seen_systems: list[str] = []
+
+    class CapturingLLM(ScriptedLLM):
+        async def complete(self, model, system, messages, tools, *, store):
+            seen_systems.append(system)
+            return await super().complete(model, system, messages, tools, store=store)
+
+    g = Graph.open(tmp_path / "run")
+    g.spawn("worker", name="root", task="Check skills")
+    flow = Flow(
+        profiles={"worker": AgentProfile(model="scripted", skills=[skills_dir, s2])},
+        llm=CapturingLLM(lambda _msgs, _n: _bash("spawnflow idle")),
+    )
+    flow.run(g)
+
+    assert seen_systems
+    sys_prompt = seen_systems[0]
+    assert "<available_skills>" in sys_prompt
+    assert "`code-review`" in sys_prompt
+    assert "`deploy`" in sys_prompt
+    assert "SECRET_TOKEN_999" not in sys_prompt
+
+
+def test_bundled_spawnflow_skill_and_cli() -> None:
+    """Bundled `spawnflow` skill exists, parses cleanly, and `spawnflow skill path` returns it."""
+    import subprocess
+    import sys
+
+    sdir = bundled_skill_dir()
+    assert (sdir / "SKILL.md").is_file()
+    skills = discover_skills([sdir])
+    assert len(skills) == 1
+    assert skills[0].name == "spawnflow"
+    assert "spawnflow" in skills[0].description
+
+    res = subprocess.run(
+        [sys.executable, "-m", "spawnflow.cli.main", "skill", "path"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert Path(res.stdout.strip()).resolve() == sdir.resolve()
+
+
+def test_claude_code_harness_turn_and_resume(tmp_path: Path) -> None:
+    """`ClaudeCodeHarness` injects CLI env, records incremental cost on `--resume`, and passes `--max-budget-usd`."""
+    fake_claude = tmp_path / "fake_claude.py"
+    fake_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "resumed = '--resume' in args\n"
+        "assert '--max-budget-usd' in args\n"
+        "cap = args[args.index('--max-budget-usd') + 1]\n"
+        "key = 'claude/turn2' if resumed else 'claude/turn1'\n"
+        "subprocess.run(['spawnflow', 'put', key, cap], stdout=subprocess.DEVNULL, check=True)\n"
+        "if not resumed:\n"
+        "    print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'Checking files'}, {'type': 'tool_use', 'id': 'tu_1', 'name': 'Bash', 'input': {'command': 'echo hi > note.txt'}}]}}), flush=True)\n"
+        "    open('note.txt', 'w').write('hi\\n')\n"
+        "    print(json.dumps({'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'tu_1', 'content': 'ok'}]}}), flush=True)\n"
+        "print(json.dumps({\n"
+        "    'type': 'result',\n"
+        "    'session_id': 'sess_123',\n"
+        "    'result': 'resumed-ok' if resumed else 'first-ok',\n"
+        "    # Claude CLI returns CUMULATIVE session total_cost_usd on --resume\n"
+        "    'total_cost_usd': 0.05 if resumed else 0.02,\n"
+        "    'usage': {'input_tokens': 120, 'output_tokens': 30, 'cache_read_input_tokens': 10},\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
+
+    g = Graph.open(tmp_path / "run")
+    root = g.spawn("cc", name="lead", task="Build feature")
+    seen_tools: list[str] = []
+    flow = Flow(
+        profiles={
+            "cc": AgentProfile(
+                harness=ClaudeCodeHarness(executable=str(fake_claude), max_budget_usd=1.25)
+            )
+        },
+    )
+    flow.run(
+        g,
+        consumers=[
+            lambda ev, _g: (
+                seen_tools.append(str(ev.data.get("command", "")))
+                if ev.kind == "tool_start"
+                else None
+            )
+        ],
+    )
+
+    assert g.get("claude/turn1") == "1.2500"
+    assert root.meta["claude_session_id"] == "sess_123"
+    assert root.meta["claude_session_cost_usd"] == pytest.approx(0.02)
+    assert root.last_message == "first-ok"
+    assert root.state == NodeState.IDLE
+    assert seen_tools == ["echo hi > note.txt"]
+    assert sum(1 for n in root.nodes if n.op == "step") == 2
+    assert root.read_file("note.txt") == "hi\n"
+    assert g.usage().input_tokens == 120
+    assert g.usage().cost_usd == pytest.approx(0.02)
+
+    # Wake with a follow-up message -> driver passes --resume sess_123 and commits only delta (0.03)
+    root.inject("Now add tests")
+    flow.run(g)
+    assert g.get("claude/turn2") == "1.2500"
+    assert root.last_message == "resumed-ok"
+    assert root.meta["claude_session_cost_usd"] == pytest.approx(0.05)
+    assert g.usage().input_tokens == 240
+    assert g.usage().cost_usd == pytest.approx(0.05)
+
+
+def test_codex_harness_turn_and_resume(tmp_path: Path) -> None:
+    """`CodexHarness` parses JSONL events, persists thread_id, and resumes via `codex exec resume`."""
+    fake_codex = tmp_path / "fake_codex.py"
+    fake_codex.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "resumed = len(args) >= 2 and args[1] == 'resume'\n"
+        "subprocess.run(['spawnflow', 'put', 'codex/' + ('t2' if resumed else 't1'), 'yes'], check=True)\n"
+        "if not resumed:\n"
+        "    print(json.dumps({'type': 'thread.started', 'thread_id': 'thr_99'}))\n"
+        "    print(json.dumps({'type': 'item.started', 'item': {'type': 'command_execution', 'command': 'pytest -q'}}))\n"
+        "    print(json.dumps({'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'pytest -q', 'aggregated_output': '1 passed', 'exit_code': 0}}))\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'codex-t2' if resumed else 'codex-t1'}}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 80, 'output_tokens': 20, 'cached_input_tokens': 5}}))\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    g = Graph.open(tmp_path / "run")
+    root = g.spawn("cx", name="coder", task="Fix bug")
+    flow = Flow(
+        profiles={"cx": AgentProfile(harness=CodexHarness(executable=str(fake_codex)))},
+    )
+    flow.run(g)
+
+    assert g.get("codex/t1") == "yes"
+    assert root.meta["codex_thread_id"] == "thr_99"
+    assert root.last_message == "codex-t1"
+    assert g.usage().input_tokens == 80
+
+    root.inject("Verify fix")
+    flow.run(g)
+    assert g.get("codex/t2") == "yes"
+    assert root.last_message == "codex-t2"
+
+
+def test_acp_harness_jsonrpc_handshake_and_prompt(tmp_path: Path) -> None:
+    """`ACPHarness` speaks JSON-RPC 2.0 (initialize, session/new, session/prompt, updates, permission)."""
+    import sys
+
+    fake_acp = tmp_path / "fake_acp.py"
+    fake_acp.write_text(
+        "import json, subprocess, sys\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    mid, method = msg.get('id'), msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'protocolVersion': 1}}), flush=True)\n"
+        "    elif method == 'session/new':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 'acp_s1'}}), flush=True)\n"
+        "    elif method == 'session/prompt':\n"
+        "        # Request permission from client, then run spawnflow put and stream chunks\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': 99, 'method': 'session/request_permission', 'params': {'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}]}}), flush=True)\n"
+        "        perm = json.loads(sys.stdin.readline())\n"
+        "        assert perm['result']['outcome']['optionId'] == 'allow_once'\n"
+        "        subprocess.run(['spawnflow', 'put', 'acp/done', 'true'], stdout=subprocess.DEVNULL, check=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'content': {'type': 'text', 'text': 'hello '}}}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'content': {'type': 'text', 'text': 'acp'}}}}), flush=True)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'stopReason': 'end_turn'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    g = Graph.open(tmp_path / "run")
+    root = g.spawn("acp", name="universal", task="Run via ACP")
+    flow = Flow(
+        profiles={"acp": AgentProfile(harness=ACPHarness([sys.executable, str(fake_acp)]))},
+    )
+    flow.run(g)
+
+    assert g.get("acp/done") == "true"
+    assert root.meta["acp_session_id"] == "acp_s1"
+    assert root.last_message == "hello acp"
+
+
+def test_spawnflow_exec_records_node_and_snapshot(tmp_path: Path) -> None:
+    """`spawnflow exec` runs through Flow's BashRunner and commits a real `Node` with workspace snapshot."""
+    fake_cli = tmp_path / "fake_exec_cli.py"
+    fake_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, subprocess\n"
+        "res = subprocess.run(['spawnflow', 'exec', 'echo recorded > out.txt && echo done'], capture_output=True, text=True, check=True)\n"
+        "assert res.stdout.strip() == 'done'\n"
+        "print(json.dumps({'type': 'result', 'session_id': 's_exec', 'result': 'exec-ok', 'total_cost_usd': 0.01, 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+        encoding="utf-8",
+    )
+    fake_cli.chmod(0o755)
+
+    g = Graph.open(tmp_path / "run")
+    root = g.spawn("cc", name="worker", task="Run via exec")
+    flow = Flow(
+        profiles={"cc": AgentProfile(harness=ClaudeCodeHarness(executable=str(fake_cli)))},
+    )
+    flow.run(g)
+
+    assert root.last_message == "exec-ok"
+    step_nodes = [n for n in root.nodes if n.op == "step"]
+    assert len(step_nodes) == 2
+    assert root.read_file("out.txt", at=step_nodes[0].sha) == "recorded\n"
+
+
+def test_standalone_server_and_remote_worker_with_sse(tmp_path: Path) -> None:
+    """Standalone `Server` + independent HTTP `Worker` + SSE `/events` work with zero `Flow`."""
+    import json
+    import urllib.request
+
+    from spawnflow import Server, TurnContext, TurnResult, Worker
+
+    class _RemoteHarness:
+        async def step(self, ctx: TurnContext) -> TurnResult:
+            ctx.emit_tool_start("echo remote")
+            ctx.record_node("echo remote", "remote\n", "running remotely")
+            ctx.set_meta(ran_on="remote-worker")
+            return TurnResult(
+                text="remote-done",
+                usage=Usage(input_tokens=50, output_tokens=10, cost_usd=0.005),
+                wants_idle=True,
+                idle_reason="turn_done",
+            )
+
+    g = Graph.open(tmp_path / "cluster-run")
+    root = g.spawn("gpu", "Run remote experiment", name="exp1")
+
+    with Server(g, host="127.0.0.1", port=0) as srv:
+        worker = Worker(srv.url, {"gpu": _RemoteHarness()})
+        did_work = asyncio.run(worker.run_one())
+        assert did_work is True
+        assert asyncio.run(worker.run_one()) is False
+
+        # Verify health endpoint
+        with urllib.request.urlopen(f"{srv.url}/health", timeout=5) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["ok"] is True
+            assert health["running"] == 0
+
+    assert root.state == NodeState.IDLE
+    assert root.last_message == "remote-done"
+    assert root.meta["ran_on"] == "remote-worker"
+    assert sum(1 for n in root.nodes if n.op == "step") == 2
+    assert g.usage().cost_usd == pytest.approx(0.005)
+
+
+def test_graph_svg_step_svg_and_timeline(tmp_path: Path) -> None:
+    """`timeline`, `graph_svg`, and `step_svg` render any saved `Graph` cleanly with stdlib."""
+    from spawnflow import graph_svg, step_svg, timeline
+
+    g = Graph.open(tmp_path / "viz")
+    lead = g.spawn("lead", "Coordinate", name="lead")
+    lead.record("echo hi", "hi\n", snapshot_workdir=False)
+    child = g.spawn("worker", "Subtask", name="worker_0", parent=lead)
+    child.record("echo done", "done\n", snapshot_workdir=False)
+    g.put("answer/final", "42", author=child.id)
+    child.set_done()
+    lead.set_done()
+
+    entries = timeline(g)
+    assert len(entries) >= 6
+    svg = graph_svg(g)
+    assert "<svg" in svg and "lead" in svg and "worker_0" in svg and "answer/final" in svg
+    s0 = step_svg(g, 2)
+    assert "<svg" in s0 and "step 3/" in s0
+
+
+def test_llm_query_resolves_harness_model_and_byom_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`llm_query` falls back to `harness.model`, and `build_client` honors `ANTHROPIC_BASE_URL`."""
+    from spawnflow.harness.claude import ClaudeCodeHarness
+    from spawnflow.harness.llm import OpenAIClient, build_client
+
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://byom.example.test")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "unused")
+
+    client = build_client("qwen4-35b-a3b")
+    assert isinstance(client, OpenAIClient)
+    assert client.api == "chat"
+    assert str(client._client.base_url).rstrip("/") == "https://byom.example.test/v1"
+
+    seen_models: list[str] = []
+
+    class _CaptureLLM:
+        async def complete(self, model, system, messages, tools, *, store):
+            seen_models.append(model)
+            return LLMResponse(text="ok", usage=Usage(input_tokens=5, output_tokens=2))
+
+    flow = Flow(
+        profiles={"peer": AgentProfile(harness=ClaudeCodeHarness(model="qwen4-35b-a3b"))},
+        llm=_CaptureLLM(),
+    )
+    out = asyncio.run(flow.llm_query("ping"))
+    assert out == "ok"
+    assert seen_models == ["qwen4-35b-a3b"]
+
+
+def test_compact_skips_external_cli_harness(tmp_path: Path) -> None:
+    """`Compact` no-ops on external CLI harnesses that manage their own session compaction."""
+    from spawnflow.harness.claude import ClaudeCodeHarness
+
+    g = Graph.open(tmp_path / "ext_compact")
+    root = g.spawn("peer", name="root", task="Long task")
+    for i in range(8):
+        root.record(f"echo {i}", f"{i}\n", snapshot_workdir=False)
+
+    called = False
+
+    class _FailLLM:
+        async def complete(self, *args, **kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("Compact should skip external CLI harnesses by default")
+
+    flow = Flow(
+        profiles={"peer": AgentProfile(harness=ClaudeCodeHarness(model="qwen4-35b-a3b"))},
+        llm=_FailLLM(),
+    )
+    hook = Compact(max_tokens=None, max_messages=3, keep_head=1, keep_recent=2)
+    asyncio.run(hook.before_step(flow, root))
+    assert not called
+
+
+def test_external_harness_preserves_custom_profile_system(tmp_path: Path) -> None:
+    """Custom `AgentProfile.system` (and suffixes after `DEFAULT_PROMPT`) must not be dropped."""
+    from spawnflow.flow import DEFAULT_PROMPT
+    from spawnflow.graph.types import Message
+    from spawnflow.harness.base import TurnContext, _new_user_prompt
+
+    def _ctx(system: str) -> TurnContext:
+        return TurnContext(
+            agent_id="a_123",
+            name="peer_0",
+            profile="peer",
+            workdir=tmp_path,
+            system=system,
+            env={},
+            bin_dir=tmp_path,
+            messages=[Message(sha="0", role="user", text="Solve the task.")],
+        )
+
+    # 1. Pure custom system prompt replaces EXTERNAL_PREAMBLE cleanly
+    custom = _new_user_prompt(_ctx("Custom peer prompt with forum/ and graph."), is_first=True)
+    assert "Custom peer prompt with forum/ and graph." in custom
+    assert "spawnflow watch" not in custom
+    assert "Task:\nSolve the task." in custom
+
+    # 2. Default prompt + suffix keeps EXTERNAL_PREAMBLE and preserves the suffix
+    extended = _new_user_prompt(_ctx(f"{DEFAULT_PROMPT}\n\nExtra peer rules."), is_first=True)
+    assert "You are running as agent `peer_0`" in extended
+    assert "Extra peer rules." in extended
+    assert "Task:\nSolve the task." in extended

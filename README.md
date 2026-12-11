@@ -137,12 +137,37 @@ flow = Flow(
 )
 ```
 
+## External Harnesses (`ClaudeCodeDriver`, `CodexDriver`, `ACPDriver`)
+
+Mix external CLI/ACP coding agents with built-in bash agents in the same `Flow` — every driver gets `SPAWNFLOW_URL`, `SPAWNFLOW_AGENT_ID`, and `spawnflow` on `PATH`:
+
+```python
+from spawnflow import ACPDriver, AgentProfile, ClaudeCodeDriver, CodexDriver, Flow
+
+flow = Flow(
+    profiles={
+        "lead": AgentProfile(driver=ClaudeCodeDriver()),
+        "coder": AgentProfile(driver=CodexDriver()),
+        "acp": AgentProfile(driver=ACPDriver(["claude-code-acp"])),
+        "fast": AgentProfile(model="gpt-5.4-mini"),  # built-in bash driver
+    }
+)
+```
+
 ## Hooks & Read-Only Consumers
 
 - **Active Hooks** (`hooks=[...]`): enforce policy and wake agents via 5 duck-typed seams (`start`, `before_step`, `before_launch`, `after_event`, `end`).
   - Built-ins: `Budget(tokens=..., usd=..., seconds=..., turns=..., scope=...)`, `Compact(max_tokens=..., max_chars=..., max_messages=...)`, `MaxDepth`, `MaxChildren`, `MaxAlive`, `AutoResume`, `CadenceWake`, `WatchWake`, `Stop`.
 - **Read-Only Consumers** (`consumers=[...]`): observe events without mutating the graph.
   - Built-ins: `LiveTree()`, `TraceLogger(path)`.
+
+## Agent Skills (`SKILL.md`)
+
+- **For Claude Code / Cursor / Codex:** `spawnflow` bundles its own `SKILL.md` (`skills/spawnflow/SKILL.md`). After installing, symlink it with:
+  ```bash
+  mkdir -p ~/.claude/skills && ln -s "$(spawnflow skill path)" ~/.claude/skills/spawnflow
+  ```
+- **For `spawnflow` agents:** pass `skills=[".claude/skills", "path/to/SKILL.md"]` on `AgentProfile(...)`. Only a compact `<available_skills>` catalog is added to the system prompt; agents read the full `SKILL.md` via `bash` on demand.
 
 ## Development
 

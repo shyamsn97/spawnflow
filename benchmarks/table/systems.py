@@ -198,7 +198,7 @@ def spawnflow(task: str, workdir: Path, limits: Limits, model: str, depth: int) 
 
 def direct(task: str, workdir: Path, limits: Limits, model: str) -> Outcome:
     """The whole document in one prompt; the reply is written to ``answer.txt``."""
-    from spawnflow.llm import client_for
+    from spawnflow.harness.llm import client_for
 
     prompt = (
         f"{task}\n\nInstead of writing a file, reply with only the answer. "

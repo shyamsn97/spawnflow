@@ -14,11 +14,11 @@ from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
 TASK = """\
 1. Launch a writer agent:
-   `spawnflow spawn --profile writer --name writer "Write a four-line poem about a lighthouse to poem.txt, then run spawnflow idle."`
-2. Run `spawnflow idle` to sleep until the writer finishes.
-3. Read `poem.txt`, then send the writer a concrete critique using `spawnflow send writer "<critique>"`
-   (which wakes the writer to revise `poem.txt`), then run `spawnflow idle` until it finishes.
-4. Do this critique-and-revise cycle TWICE, then run `spawnflow put poem/final "$(cat poem.txt)"` and `spawnflow idle`."""
+   `spawnflow spawn --profile writer --name writer "Write a four-line poem about a lighthouse to poem.txt, then run 'spawnflow send reviewer draft_ready' and 'spawnflow idle'."`
+2. Run `spawnflow idle` to sleep until the writer messages you.
+3. Read `poem.txt`, then send the writer a concrete critique using `spawnflow send writer "<critique> — revise poem.txt, then run 'spawnflow send reviewer revised' and 'spawnflow idle'."`
+   (which wakes the writer to revise `poem.txt`), then run `spawnflow idle` until it replies.
+4. Do this critique-and-revise cycle TWICE, then run `spawnflow put poem/final "$(cat poem.txt)"` and `spawnflow done`."""
 
 
 def main() -> None:

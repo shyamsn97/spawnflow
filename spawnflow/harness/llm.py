@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from .graph import Message, Usage
-from .store import ObjectStore
+from ..graph import Message, ObjectStore, Usage
 
 
 class BadRequestError(Exception):
@@ -132,19 +132,23 @@ class OpenAIClient:
         base_url: str | None = None,
         reasoning_effort: str | None = None,
         api: str | None = None,
-        timeout: float = 120.0,
+        timeout: float | None = None,
         client: Any = None,
     ) -> None:
         import openai
 
+        effective_base_url = base_url or os.environ.get("OPENAI_BASE_URL")
+        effective_timeout = (
+            timeout if timeout is not None else (600.0 if effective_base_url else 120.0)
+        )
         self._openai = openai
         self._client = (
             client
             if client is not None
-            else openai.AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+            else openai.AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=effective_timeout)
         )
         self.reasoning_effort = reasoning_effort
-        self.api = api or ("chat" if base_url else "responses")
+        self.api = api or ("chat" if effective_base_url else "responses")
 
     async def aclose(self) -> None:
         close_fn = getattr(self._client, "close", None)
@@ -353,11 +357,15 @@ class AnthropicClient:
         import anthropic
 
         self._anthropic = anthropic
-        self._client = (
-            client
-            if client is not None
-            else anthropic.AsyncAnthropic(api_key=api_key, timeout=timeout)
-        )
+        if client is not None:
+            self._client = client
+        else:
+            kwargs: dict[str, Any] = {"timeout": timeout}
+            if api_key is not None:
+                kwargs["api_key"] = api_key
+            elif not os.environ.get("ANTHROPIC_API_KEY") and os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+                kwargs["auth_token"] = os.environ["ANTHROPIC_AUTH_TOKEN"]
+            self._client = anthropic.AsyncAnthropic(**kwargs)
         self._max_tokens = max_tokens
 
     async def aclose(self) -> None:
@@ -426,6 +434,28 @@ class AnthropicClient:
 
 
 def build_client(model: str, *, reasoning_effort: str | None = None) -> LLMClient:
+    if os.environ.get("OPENAI_BASE_URL"):
+        return OpenAIClient(reasoning_effort=reasoning_effort)
+    anth_base = os.environ.get("ANTHROPIC_BASE_URL")
+    if anth_base:
+        try:
+            import anthropic  # noqa: F401
+        except ImportError:
+            base = anth_base.rstrip("/")
+            if not base.endswith("/v1"):
+                base = f"{base}/v1"
+            key = (
+                os.environ.get("ANTHROPIC_AUTH_TOKEN")
+                or os.environ.get("ANTHROPIC_API_KEY")
+                or "unused"
+            )
+            return OpenAIClient(
+                api_key=key,
+                base_url=base,
+                reasoning_effort=reasoning_effort,
+                api="chat",
+            )
+        return AnthropicClient()
     if model.startswith("claude"):
         return AnthropicClient()
     return OpenAIClient(reasoning_effort=reasoning_effort)
