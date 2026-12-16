@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial, wraps
+from inspect import signature
 from pathlib import Path
+from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 
 from .store import uid
@@ -13,6 +18,68 @@ from .types import Message, Node, NodeState, Usage, Watch, _store_message
 
 if TYPE_CHECKING:
     from .graph import Graph
+
+
+def _operation(method: Callable, *, write: bool = False) -> Callable:
+    """Route a public Graph/Agent operation before it reads any cached state."""
+    sig = signature(method)
+    op = method.__name__
+
+    @wraps(method)
+    def routed(self: Graph | Agent, *args: Any, **kwargs: Any) -> Any:
+        graph = self.graph if isinstance(self, Agent) else self
+        with graph.store._lock:
+            call = graph._call
+            if call is None:
+                if not write:
+                    return method(self, *args, **kwargs)
+                with graph.store._writing() as previous:
+                    if graph._revision != previous:
+                        graph._load_indexes()
+                    graph._revision = graph.store._revision
+                    return method(self, *args, **kwargs)
+            if write and graph.store.readonly:
+                raise PermissionError("Graph was opened with readonly=True")
+
+        # Don't hold the local lock over a synchronous transport call.
+        body = sig.bind(self, *args, **kwargs).arguments
+        del body["self"]
+        if isinstance(self, Agent):
+            body["agent_id"] = self.id
+        return graph._remote(call, op, body)
+
+    return routed
+
+
+_mutation = partial(_operation, write=True)
+
+
+def _step_meta(gaps: list[str] | None) -> dict[str, Any]:
+    if gaps is None:
+        return {}
+    if not isinstance(gaps, list) or any(not isinstance(g, str) or not g.strip() for g in gaps):
+        raise ValueError("gaps must be a list of non-empty strings")
+    return {"gaps": list(gaps), "complete": False} if gaps else {}
+
+
+def _completed_call(call: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(call, dict):
+        raise ValueError("each call must be an object")
+    name, args, cid = call.get("name"), call.get("input"), call.get("id")
+    if not isinstance(name, str) or not name.strip() or args is None:
+        raise ValueError("provide a command or a tool name and JSON input")
+    if name in ("bash", "Bash") and (
+        not isinstance(args, dict) or not isinstance(args.get("command"), str)
+    ):
+        raise ValueError("Bash requires a command string")
+    if cid is not None and (not isinstance(cid, str) or not cid.strip()):
+        raise ValueError("call id must be a non-empty string")
+    if not isinstance(call.get("output"), str):
+        raise ValueError("each completed call requires a text output")
+    result = call.get("outcome")
+    if result is not None and not isinstance(result, dict):
+        raise ValueError("outcome must be a JSON object")
+    return dict(id=cid, name=name, input=args, output=call["output"], outcome=result or {})
 
 
 class Agent:
@@ -64,11 +131,29 @@ class Agent:
 
     @property
     def steps(self) -> int:
-        """Number of executed step nodes on this agent (O(1) cached)."""
+        """Number of step nodes on this agent, including recorded tool batches."""
         data = self._data()
         if "steps" in data:
             return int(data["steps"])
         return sum(1 for n in self.nodes if n.op == "step")
+
+    @property
+    def turns(self) -> int:
+        """Harness rounds closed by `commit_step`. Recorded tool batches are not rounds."""
+        return self._turn_count()
+
+    def _turn_count(self) -> int:
+        data = self._data()
+        if "turns" in data:
+            return int(data["turns"])
+        return sum(
+            1
+            for node in self.nodes
+            if node.op == "step"
+            and node.agent_id == self.id
+            and not node.meta.get("recorded")
+            and node.sha not in self.graph._legacy_recorded
+        )
 
     @property
     def nodes(self) -> list[Node]:
@@ -105,9 +190,11 @@ class Agent:
 
     @property
     def last_message(self) -> str:
-        for m in reversed(self.messages()):
-            if m.role == "assistant" and m.text.strip():
-                return m.text.strip()
+        # Wait/status requests need the last reply, not every prior tool output.
+        for sha in reversed(self.head.message_shas):
+            msg = self.graph.store.get_obj(sha)
+            if msg["role"] == "assistant" and (text := msg.get("text", "").strip()):
+                return text
         return ""
 
     def depth(self) -> int:
@@ -118,6 +205,7 @@ class Agent:
             pid = self.graph._get_agent_data(pid).get("parent_id")
         return d
 
+    @_operation
     def children(self) -> list[Agent]:
         return [Agent(self.graph, cid) for cid in self.graph._children.get(self.id, [])]
 
@@ -140,6 +228,7 @@ class Agent:
         meta: dict[str, Any] | None = None,
         event_kind: str | None = None,
         event_data: dict[str, Any] | None = None,
+        count_turn: bool = False,
     ) -> Node:
         data = dict(self._data())
         parent_sha = data.get("head")
@@ -160,6 +249,8 @@ class Agent:
             payload["usage"] = usage.as_dict()
             prev_u = Usage.from_dict(data.get("usage"))
             data["usage"] = (prev_u + usage).as_dict()
+        if op == "step" and (scope := (data.get("meta") or {}).get("capture_scope")):
+            meta = {**(meta or {}), "capture_scope": scope}
         if meta:
             payload["meta"] = dict(meta)
         sha = self.graph.store.put_obj("snapshot", payload)
@@ -169,7 +260,11 @@ class Agent:
         data["state"] = str(state)
         if op == "step":
             data["steps"] = int(data.get("steps", 0)) + 1
+        if count_turn:
+            data["turns"] = self._turn_count() + 1
         self.graph._save_agent_data(self.id, data, old_state=old_state)
+        if meta and "source_id" in meta:
+            self.graph._append_sources[self.id][meta["source_id"]] = sha
 
         snap = Node.from_obj(sha, payload)
         if event_kind is not None:
@@ -181,6 +276,7 @@ class Agent:
             )
         return snap
 
+    @_mutation
     def inject(
         self,
         text: str,
@@ -204,7 +300,10 @@ class Agent:
             event_data={"from_agent_id": from_agent_id, "text": text, "reason": reason},
         )
 
+    @_mutation
     def set_idle(self, *, reason: str = "idle") -> Node:
+        if self.state == NodeState.DONE:
+            raise ValueError(f"cannot idle DONE agent {self.id}")
         head = self.head
         return self._commit(
             op="idle",
@@ -216,6 +315,7 @@ class Agent:
             event_data={"reason": reason},
         )
 
+    @_mutation
     def set_done(self, *, reason: str = "done") -> Node:
         head = self.head
         return self._commit(
@@ -228,6 +328,7 @@ class Agent:
             event_data={"reason": reason},
         )
 
+    @_mutation
     def commit_step(
         self,
         step_msg_shas: Sequence[str],
@@ -237,10 +338,14 @@ class Agent:
         wants_done: bool = False,
         idle_reason: str = "idle",
         usage: Usage | None = None,
-        tree_sha: str | None = None,
+        tree_sha: str | None | EllipsisType = ...,
         event_data: dict[str, Any] | None = None,
+        attempt_id: str | None = None,
+        gaps: list[str] | None = None,
     ) -> Node:
-        """Atomically commit a step's messages, preserving any messages injected mid-step."""
+        """Preserve mid-step mail. Omit tree_sha to inherit; None means uncaptured."""
+        if self.state == NodeState.DONE:
+            raise ValueError(f"cannot commit a step for DONE agent {self.id}")
         head = self.head
         cut = min(base_msg_count, len(head.message_shas))
         trailing = head.message_shas[cut:]
@@ -250,14 +355,19 @@ class Agent:
             next_state = NodeState.IDLE
         else:
             next_state = NodeState.RUNNING
+        meta = _step_meta(gaps)
+        if attempt_id is not None:
+            meta["attempt_id"] = attempt_id
         snap = self._commit(
             op="step",
             state=next_state,
             message_shas=[*head.message_shas[:cut], *step_msg_shas, *trailing],
             usage=usage,
-            tree_sha=head.tree_sha if tree_sha is None else tree_sha,
+            tree_sha=head.tree_sha if tree_sha is ... else tree_sha,
+            meta=meta,
             event_kind="step",
             event_data=event_data or {},
+            count_turn=True,
         )
         if next_state in (NodeState.IDLE, NodeState.DONE):
             self.graph._emit(
@@ -271,46 +381,138 @@ class Agent:
             )
         return snap
 
-    def record(
+    def _prior_append(self, source_id: str, digest: str) -> Node | None:
+        index = self.graph._append_sources
+        if self.id not in index:
+            index[self.id] = {
+                n.meta["source_id"]: n.sha
+                for n in self.history
+                if n.agent_id == self.id and "source_id" in n.meta
+            }
+        sha = index[self.id].get(source_id)
+        if sha is None:
+            return None
+        node = Node.from_obj(sha, self.graph.store.get_obj(sha))
+        if node.meta["source_digest"] != digest:
+            raise ValueError(f"conflicting payload for source_id {source_id!r}")
+        return node
+
+    @_mutation
+    def append(
         self,
-        command: str,
-        output: str,
+        command: str | None = None,
+        output: str = "",
         *,
+        tool: str | None = None,
+        input: Any = None,
+        call_id: str | None = None,
         assistant: str = "",
-        snapshot_workdir: bool = True,
+        exit_code: int | None = None,
+        cwd: str | None = None,
+        outcome: dict[str, Any] | None = None,
+        snapshot_workdir: bool | None = None,
+        calls: list[dict[str, Any]] | None = None,
+        source_id: str | None = None,
+        gaps: list[str] | None = None,
     ) -> Node:
-        """Record a scripted bash turn (and optional workspace snapshot) onto this agent."""
+        """Append completed work as one step, without executing it or changing state.
+
+        Provide a Bash command, a tool and its input, or an ordered batch of
+        {id, name, input, output, outcome} calls. Retry with the same agent-scoped
+        source_id to retrieve the original node without recapturing files.
+        """
+        if not isinstance(assistant, str):
+            raise ValueError("assistant must be text")
+        if calls is None:
+            if command is not None:
+                if tool is not None or input is not None:
+                    raise ValueError("command and tool/input are mutually exclusive")
+                tool, input = "bash", {"command": command}
+            call = _completed_call(
+                dict(id=call_id, name=tool, input=input, output=output, outcome=outcome)
+            )
+            result = dict(call["outcome"])
+            if exit_code is not None:
+                result["exit_code"] = exit_code
+            if cwd is not None:
+                result["cwd"] = cwd
+            calls = [{**call, "outcome": result}]
+        else:
+            if not isinstance(calls, list) or not calls:
+                raise ValueError("calls must be a non-empty list")
+            if output != "" or any(
+                v is not None for v in (command, tool, input, call_id, exit_code, cwd, outcome)
+            ):
+                raise ValueError("calls cannot be combined with single-call arguments")
+            calls = [_completed_call(call) for call in calls]
+            ids = [call["id"] for call in calls]
+            if None in ids or len(set(ids)) != len(ids):
+                raise ValueError("each call in a batch requires a unique id")
+
+        meta = _step_meta(gaps)
+        # Fingerprint the observation, not generated IDs or the writer's snapshot policy.
+        payload = [assistant, calls, meta]
+        try:
+            encoded = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"expected JSON input and outcome: {exc}") from exc
+        if source_id is not None:
+            if not isinstance(source_id, str) or not source_id.strip():
+                raise ValueError("source_id must be a non-empty string")
+            digest = hashlib.sha256(encoded.encode()).hexdigest()
+            if prior := self._prior_append(source_id, digest):
+                return prior
+            meta.update(source_id=source_id, source_digest=digest)
+        meta["recorded"] = True
+        if self.state == NodeState.DONE:
+            raise ValueError(f"cannot append to DONE agent {self.id}")
+
         head = self.head
-        tc_id = uid("tc")
-        tc = {"id": tc_id, "command": command}
-        a_sha = _store_message(self.graph.store, "assistant", assistant, tool_calls=(tc,))
-        t_sha = _store_message(self.graph.store, "tool", output, call_id=tc_id)
-        tree_sha = (
-            self.graph.store.snapshot_dir(self.workdir)
-            if snapshot_workdir and self.workdir.exists()
-            else head.tree_sha
-        )
+        store = self.graph.store
+        tools = [dict(id=c["id"] or uid("tc"), name=c["name"], input=c["input"]) for c in calls]
+        shas = [_store_message(store, "assistant", assistant, tool_calls=tools)]
+        for tc, call in zip(tools, calls, strict=True):
+            shas.append(
+                _store_message(
+                    store, "tool", call["output"], call_id=tc["id"], outcome=call["outcome"]
+                )
+            )
+        tree_sha = None
+        if store.should_snapshot(self.workdir, snapshot_workdir):
+            if not self.workdir.is_dir():
+                raise FileNotFoundError(f"Missing workspace: {self.workdir}")
+            tree_sha = store.snapshot_dir(self.workdir)
+        previews = [
+            (tc["input"]["command"] if tc["name"] in ("bash", "Bash") else tc["name"])[:120]
+            for tc in tools
+        ]
         return self._commit(
             op="step",
             state=self.state,
-            message_shas=[*head.message_shas, a_sha, t_sha],
+            message_shas=[*head.message_shas, *shas],
             tree_sha=tree_sha,
+            meta=meta,
             event_kind="step",
-            event_data={"tool_calls": [command[:120]], "recorded": True},
+            event_data={"tool_calls": previews, "recorded": True},
         )
 
+    record = append
+
     def read_file(self, rel_path: str, *, at: str | None = None) -> str:
-        """Read a file from snapshot `at` (default: current `head`) or fallback to `workdir`."""
+        """Read saved files. Only an implicit current read may fall back to live files."""
         snap = self.head if at is None else Node.from_obj(at, self.graph.store.get_obj(at))
         if snap.tree_sha is not None:
             files = self.graph.store.read_tree(snap.tree_sha)
             if rel_path in files:
                 return self.graph.store.get_bytes(files[rel_path]).decode("utf-8")
+        if at is not None:
+            raise FileNotFoundError(f"{rel_path!r} not captured at {at}")
         p = self.workdir / rel_path
         if p.exists():
             return p.read_text(encoding="utf-8")
         raise FileNotFoundError(f"{rel_path!r} not found in snapshot or workdir")
 
+    @_mutation
     def drop(self, index: int) -> Node:
         head = self.head
         shas = list(head.message_shas)
@@ -327,6 +529,7 @@ class Agent:
             event_data={"op": "drop", "index": index},
         )
 
+    @_mutation
     def replace(self, index: int, text: str) -> Node:
         head = self.head
         shas = list(head.message_shas)
@@ -339,6 +542,7 @@ class Agent:
             text,
             tool_calls=old.all_tool_calls or None,
             call_id=old.call_id,
+            outcome=old.outcome,
         )
         shas[index] = new_sha
         return self._commit(
@@ -351,6 +555,7 @@ class Agent:
             event_data={"op": "replace", "index": index},
         )
 
+    @_mutation
     def compact(
         self,
         summary: str,
@@ -390,6 +595,7 @@ class Agent:
             event_data={"op": "compact", "dropped": tail_start - keep_head},
         )
 
+    @_mutation
     def strip_reasoning(self) -> Node:
         head = self.head
         new_shas: list[str] = []
@@ -402,6 +608,7 @@ class Agent:
                     m.text,
                     tool_calls=m.all_tool_calls or None,
                     call_id=m.call_id,
+                    outcome=m.outcome,
                     usage=m.usage,
                 )
             new_shas.append(msha)
@@ -412,6 +619,7 @@ class Agent:
             tree_sha=head.tree_sha,
         )
 
+    @_mutation
     def watch(self, prefix: str, *, match: str | None = None) -> None:
         clean = prefix.lstrip("/")
         data = dict(self._data())
@@ -423,6 +631,7 @@ class Agent:
             self.graph._save_agent_data(self.id, data)
             self.graph._index_watch(self.id, clean)
 
+    @_mutation
     def unwatch(self, prefix: str) -> None:
         clean = prefix.lstrip("/")
         data = dict(self._data())
@@ -433,6 +642,7 @@ class Agent:
         self.graph._save_agent_data(self.id, data)
         self.graph._unindex_watch(self.id, clean)
 
+    @_mutation
     def tag(self, **meta: Any) -> None:
         data = dict(self._data())
         cur = dict(data.get("meta") or {})
@@ -440,6 +650,45 @@ class Agent:
         data["meta"] = cur
         self.graph._save_agent_data(self.id, data)
 
+    @staticmethod
+    def _reset_session(record: dict[str, Any]) -> None:
+        """History can cross branches, but a live harness session cannot."""
+        record["restored"] = True
+        meta = record.setdefault("meta", {})
+        for key in (
+            "session_id",
+            "claude_session_id",
+            "claude_session_cost_usd",
+            "codex_thread_id",
+            "pi_session_id",
+            "acp_session_id",
+            "native_session",
+            "last_hooks",
+            meta.pop("_session_meta_key", None),
+        ):
+            meta.pop(key, None)
+
+    def _fork_point(self, at: str | None) -> Node:
+        """Validate only the selected prefix, including inherited ancestors."""
+        history = self.history
+        target = history[-1] if at is None else next((n for n in history if n.sha == at), None)
+        if target is None:
+            raise ValueError(f"Node {at!r} is not in the history of agent {self.id}")
+        last_valid = "none"
+        for node in history:
+            if gaps := node.meta.get("gaps"):
+                raise ValueError(
+                    f"Capture gap at {node.sha}: {'; '.join(gaps)}; last valid node: {last_valid}"
+                )
+            if node is target:
+                break
+            if node.tree_sha is not None:
+                last_valid = node.sha
+        if at is not None and target.tree_sha is None:
+            raise ValueError(f"No workspace snapshot at {at}; last valid node: {last_valid}")
+        return target
+
+    @_mutation
     def fork(
         self,
         *,
@@ -458,17 +707,29 @@ class Agent:
             if existing is not None:
                 return Agent(self.graph, existing)
 
-        snap = self.head if at is None else Node.from_obj(at, self.graph.store.get_obj(at))
+        snap = self._fork_point(at)
         new_id = uid("a")
         branch_name = name or f"{self.name}-fork-{new_id[-4:]}"
         if workdir is not None:
-            dst_dir = Path(workdir)
+            dst_dir = Path(workdir).absolute()
         elif shared_workdir:
             dst_dir = self.workdir
         else:
             dst_dir = self.graph.store.workdirs_dir / new_id
 
-        if dst_dir.resolve() == self.workdir.resolve():
+        dst = dst_dir.resolve()
+        if at is not None:
+            if shared_workdir or dst == self.workdir.resolve():
+                raise ValueError("A historical fork requires a separate workspace")
+            if workdir is not None and any(
+                dst.is_relative_to(root) or root.is_relative_to(dst)
+                for root in self.graph.workspaces()
+            ):
+                raise ValueError("Historical fork destination overlaps an existing workspace")
+            if dst.exists() and (not dst.is_dir() or any(dst.iterdir())):
+                raise FileExistsError(f"Historical fork requires an empty directory: {dst}")
+
+        if dst == self.workdir.resolve():
             dst_dir.mkdir(parents=True, exist_ok=True)
         elif snap.tree_sha is not None:
             self.graph.store.restore_tree(snap.tree_sha, dst_dir)
@@ -510,9 +771,11 @@ class Agent:
             "created_at": ts,
             "usage": Usage().as_dict(),
             "steps": 0,
+            "turns": 0,
             "watches": watches,
             "meta": meta,
         }
+        self._reset_session(record)
         self.graph._register_agent(record)
         self.graph._emit(
             "fork",

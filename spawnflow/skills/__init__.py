@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +31,6 @@ def parse_skill(path: str | Path) -> Skill:
     lines = text.splitlines()
 
     meta: dict[str, str] = {}
-    body_start = 0
     if lines and lines[0].strip() == "---":
         end_idx = None
         for i in range(1, len(lines)):
@@ -38,7 +38,6 @@ def parse_skill(path: str | Path) -> Skill:
                 end_idx = i
                 break
         if end_idx is not None:
-            body_start = end_idx + 1
             cur_key: str | None = None
             cur_buf: list[str] = []
             for raw in lines[1:end_idx]:
@@ -61,15 +60,10 @@ def parse_skill(path: str | Path) -> Skill:
             if cur_key is not None:
                 meta[cur_key] = " ".join(x for x in cur_buf if x).strip()
 
-    name = meta.get("name") or p.parent.name
-    description = meta.get("description") or ""
-    if not description:
-        for line in lines[body_start:]:
-            stripped = line.strip().lstrip("#").strip()
-            if stripped:
-                description = stripped
-                break
-    return Skill(name=name, description=description, path=p)
+    # A missing description must not promote the first instruction into the catalog.
+    return Skill(
+        name=meta.get("name") or p.parent.name, description=meta.get("description", ""), path=p
+    )
 
 
 def discover_skills(sources: Iterable[str | Path]) -> list[Skill]:
@@ -121,10 +115,29 @@ def bundled_skill_dir() -> Path:
     return Path(__file__).resolve().parent / "spawnflow"
 
 
+def install_skill(target: str = "all", *, base_home: Path | None = None) -> list[Path]:
+    """Install the entry point and its references, returning the entry point paths."""
+    src = bundled_skill_dir()
+    home = base_home or Path.home()
+    targets = {
+        name: home / f".{name}" / "skills" / "spawnflow" / "SKILL.md"
+        for name in ("cursor", "claude", "codex")
+    }
+    chosen = list(targets.values()) if target == "all" else [targets[target]]
+    for dst in chosen:
+        if dst.parent.resolve() == src:
+            continue  # Already linked to the bundled skill.
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src / "references", dst.parent / "references", dirs_exist_ok=True)
+        shutil.copy2(src / "SKILL.md", dst)
+    return chosen
+
+
 __all__ = [
     "Skill",
     "bundled_skill_dir",
     "discover_skills",
     "format_skills_prompt",
+    "install_skill",
     "parse_skill",
 ]

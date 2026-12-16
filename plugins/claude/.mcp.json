@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "spawnflow": {
+      "command": "spawnflow",
+      "args": ["mcp"]
+    }
+  }
+}

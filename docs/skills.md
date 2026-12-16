@@ -4,7 +4,9 @@
 
 ## 1. Using `spawnflow` from Claude Code / Cursor / Codex
 
-`spawnflow` ships its own `SKILL.md` at `skills/spawnflow/SKILL.md` in the repository and bundled inside the Python package.
+The bundled `spawnflow/skills/spawnflow/SKILL.md` links to the same six
+workflow references used by [profile guidance](prompt_customization.md).
+Use `spawnflow --help` and `spawnflow <command> --help` for command syntax.
 
 Find the bundled skill path after `pip install spawnflow`:
 
@@ -13,11 +15,11 @@ spawnflow skill path    # prints the path to the bundled spawnflow skill directo
 spawnflow skill show    # prints the full SKILL.md
 ```
 
-Link it into Claude Code (or Cursor):
+To copy the entry point and references into a native skill directory, choose
+`claude`, `cursor` or `codex` explicitly (`all` is the default):
 
 ```bash
-mkdir -p ~/.claude/skills
-ln -s "$(spawnflow skill path)" ~/.claude/skills/spawnflow
+spawnflow skill install --target claude
 ```
 
 ## 2. Giving skills to `spawnflow` agents (`AgentProfile(skills=...)`)
@@ -37,4 +39,10 @@ flow = Flow(
 )
 ```
 
-`spawnflow` uses **progressive disclosure**: only a compact `<available_skills>` catalog (`name`, `description`, absolute path) is appended to the system prompt, costing zero tokens for unused skill bodies. When a skill is relevant, the agent reads its full `SKILL.md` (and runs any sibling scripts) via `bash`.
+Only a compact `<available_skills>` catalog (name, frontmatter description and
+absolute path) is included in the instructions. Agents read the full file on
+demand, so the worker must be able to access the advertised paths. Claude Code
+and Codex skip catalog entries for matching files in their standard user or
+workspace skill directories. Pass the launch directory to
+`profile.preview_prompt("task", workdir=...).skill_catalog` to check the result.
+`guidance="none"` does not disable explicitly configured skills.

@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "spawnflow capture claude"}]}],
+    "PreToolUse": [{"hooks": [{"type": "command", "command": "spawnflow capture claude"}]}],
+    "PostToolUse": [{"hooks": [{"type": "command", "command": "spawnflow capture claude"}]}],
+    "PostToolUseFailure": [{"hooks": [{"type": "command", "command": "spawnflow capture claude"}]}],
+    "SubagentStart": [{"hooks": [{"type": "command", "command": "spawnflow capture claude"}]}],
+    "SubagentStop": [{"hooks": [{"type": "command", "command": "spawnflow capture claude"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "spawnflow capture claude"}]}]
+  }
+}

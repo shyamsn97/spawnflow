@@ -2,56 +2,67 @@
 
 from __future__ import annotations
 
-import asyncio
+import argparse
+import shutil
 from pathlib import Path
 
-from rlmflow import Agent, Budget, Flow, Graph
+from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
 
-async def run_pipeline(topic: str, *, out_dir: Path, model: str = "gpt-5") -> Graph:
-    g = Graph.open(out_dir)
+def run_pipeline(topic: str, *, out_dir: Path, model: str = "gpt-5.4-mini") -> Graph:
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
     wd = out_dir / "workspace"
+    wd.mkdir(parents=True, exist_ok=True)
+    g = Graph.open(out_dir / "graph")
+
     flow = Flow(
-        {
-            "researcher": Agent(model=model, max_depth=0),
-            "writer": Agent(model=model, max_depth=0),
-            "editor": Agent(model=model, max_depth=0),
+        profiles={
+            "researcher": AgentProfile(model=model),
+            "writer": AgentProfile(model=model),
+            "editor": AgentProfile(model=model),
         },
+        hooks=[Budget(seconds=180, usd=2.0), MaxDepth(0)],
         concurrency=1,
     )
 
-    s1 = g.spawn(
-        f"Research `{topic}` and write concise bullet notes to `notes.md`.",
+    g.spawn(
+        "researcher",
+        f"Research `{topic}` and write concise bullet notes to `notes.md`, then run `spawnflow done`.",
         name="research",
-        agent="researcher",
         workdir=wd,
     )
-    flow.add_budget(Budget(root=s1, seconds=180))
-    await flow.run(g)
+    flow.run(g)
 
-    s2 = g.spawn(
-        "Read `notes.md` and write a crisp draft to `draft.md`.",
+    g.spawn(
+        "writer",
+        "Read `notes.md`, write a crisp 1-paragraph draft to `draft.md`, then run `spawnflow done`.",
         name="draft",
-        agent="writer",
         workdir=wd,
     )
-    flow.add_budget(Budget(root=s2, seconds=180))
-    await flow.run(g)
+    flow.run(g)
 
-    s3 = g.spawn(
-        "Read `draft.md`, tighten the prose, and write the final version to `final.md`.",
+    g.spawn(
+        "editor",
+        "Read `draft.md`, tighten the prose, write the final version to `final.md`, then run `spawnflow done`.",
         name="edit",
-        agent="editor",
         workdir=wd,
     )
-    flow.add_budget(Budget(root=s3, seconds=180))
-    await flow.run(g)
+    flow.run(g)
 
     print(g.format_tree())
+    if (wd / "final.md").exists():
+        print("\n--- final.md ---\n" + (wd / "final.md").read_text(encoding="utf-8"))
     return g
 
 
 if __name__ == "__main__":
-    asyncio.run(
-        run_pipeline("content-addressed object stores", out_dir=Path("examples/_runs/pipeline"))
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default="gpt-5.4-mini")
+    p.add_argument("--out-dir", default="examples/_runs/patterns/pipeline")
+    args = p.parse_args()
+    run_pipeline(
+        "content-addressed object stores",
+        out_dir=Path(args.out_dir),
+        model=args.model,
     )

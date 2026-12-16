@@ -8,7 +8,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .base import TurnContext, TurnResult, _build_env, _new_user_prompt
+from ..guidance import render_prompt
+from .base import TurnContext, TurnResult, _build_env, _kill_group, _pending_task
 
 
 @dataclass
@@ -25,8 +26,15 @@ class ACPHarness:
     protocol_version: int = 1
 
     async def step(self, ctx: TurnContext) -> TurnResult:
-        is_first = not ctx.meta.get("acp_initialized")
-        prompt = _new_user_prompt(ctx, is_first=is_first)
+        # Each subprocess opens a new ACP session, even on a graph wake-up.
+        prompt = render_prompt(
+            _pending_task(ctx),
+            ctx.system,
+            ctx.guidance,
+            ctx.skills,
+            kind="acp",
+            workdir=ctx.workdir,
+        ).prompt
 
         proc = await asyncio.create_subprocess_exec(
             *self.cmd,
@@ -34,7 +42,8 @@ class ACPHarness:
             env=_build_env(ctx.env, ctx.bin_dir, self.env_extra),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
             limit=16 * 1024 * 1024,
         )
         assert proc.stdin is not None and proc.stdout is not None
@@ -118,23 +127,23 @@ class ACPHarness:
             )
             sess = await _rpc("session/new", {"cwd": str(ctx.workdir), "mcpServers": []})
             session_id = str(sess.get("sessionId") or "")
-            ctx.set_meta(acp_initialized=True, acp_session_id=session_id)
+            ctx.set_meta(acp_session_id=session_id)
             res = await _rpc(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
             )
             if not chunks and isinstance(res, dict) and res.get("text"):
                 chunks.append(str(res["text"]))
-        finally:
+            proc.stdin.close()
             try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
             except TimeoutError:
-                proc.kill()
-                await proc.wait()
+                _kill_group(proc)
+                await proc.communicate()
+        except BaseException:
+            _kill_group(proc)
+            await proc.communicate()
+            raise
 
         text = "".join(chunks).strip()
         return TurnResult(

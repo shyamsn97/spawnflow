@@ -2,8 +2,16 @@
 
 from .acp import ACPHarness
 from .base import Harness, TurnContext, TurnResult
-from .bash import BashResult, BashRunner, DockerBashRunner, LocalBashRunner, ensure_cli_shim
-from .bash_llm import MAX_NO_BASH_STREAK, NO_BASH_NUDGE, BashHarness
+from .bash import (
+    MAX_NO_BASH_STREAK,
+    NO_BASH_NUDGE,
+    BashHarness,
+    BashResult,
+    BashRunner,
+    DockerBashRunner,
+    LocalBashRunner,
+    ensure_cli_shim,
+)
 from .claude import ClaudeCodeHarness
 from .codex import CodexHarness
 from .llm import (
@@ -14,6 +22,7 @@ from .llm import (
     OpenAIClient,
     build_client,
 )
+from .shell import ShellHarness
 
 __all__ = [
     "MAX_NO_BASH_STREAK",
@@ -32,6 +41,7 @@ __all__ = [
     "LLMResponse",
     "LocalBashRunner",
     "OpenAIClient",
+    "ShellHarness",
     "TurnContext",
     "TurnResult",
     "build_client",

@@ -1,4 +1,4 @@
-"""Read-only `spawnflow graph <dir> <subcmd>` CLI for inspecting saved Graphs on disk."""
+"""Offline `spawnflow graph <dir> <subcmd>` CLI. Inspections are read-only."""
 
 from __future__ import annotations
 
@@ -24,13 +24,15 @@ def _die(msg: str, code: int = 1) -> None:
     sys.exit(code)
 
 
-def _open_graph(path_str: str) -> Graph:
+def _open_graph(path_str: str, *, readonly: bool = True) -> Graph:
     p = Path(path_str)
     if not p.exists():
         _die(f"graph directory does not exist: {p}", code=2)
     if not p.is_dir():
         _die(f"not a directory: {p}", code=2)
-    return Graph.open(p, readonly=True)
+    if not readonly and not (p / "agents").is_dir():
+        _die(f"not a saved graph: {p}", code=2)
+    return Graph.open(p, readonly=readonly)
 
 
 def _agent_names(g: Graph) -> dict[str, str]:
@@ -141,7 +143,7 @@ def _node_files(
     """Return `(tree_map, fallback_workdir)` obeying strict snapshot semantics."""
     if node.tree_sha is not None:
         return agent.graph.store.read_tree(node.tree_sha), None
-    if explicit_at and node.sha != agent.head.sha:
+    if explicit_at:
         _die(
             f"no workspace snapshot recorded at {node.sha[:8]} "
             f"(enable AgentProfile(snapshot_workdir=True))",
@@ -178,11 +180,24 @@ def _single_line(text: str, limit: int) -> str:
     return s
 
 
+def _call_input(tc: dict[str, Any]) -> str:
+    args = tc.get("input", {})
+    if tc.get("name") in ("bash", "Bash") and isinstance(args, dict) and set(args) == {"command"}:
+        return str(args["command"])
+    return json.dumps(args, ensure_ascii=False)
+
+
 def _msg_chars(m: Message) -> int:
-    total = len(m.text)
-    for tc in m.all_tool_calls:
-        total += len(str(tc.get("command", "")))
-    return total
+    return len(m.text) + sum(len(_call_input(tc)) for tc in m.all_tool_calls)
+
+
+def _result_info(m: Message) -> str:
+    parts = []
+    if m.call_id:
+        parts.append(f"[call: {m.call_id}]")
+    if m.outcome:
+        parts.append(json.dumps(m.outcome, ensure_ascii=False))
+    return " ".join(parts)
 
 
 def _format_msg_compact(m: Message) -> str:
@@ -190,8 +205,10 @@ def _format_msg_compact(m: Message) -> str:
     if m.text.strip():
         parts.append(_single_line(m.text, PREVIEW_CHARS))
     for tc in m.all_tool_calls:
-        cmd = _single_line(str(tc.get("command", "")), PREVIEW_CHARS)
-        parts.append(f"[bash: {cmd}]")
+        args = _single_line(_call_input(tc), PREVIEW_CHARS)
+        parts.append(f"[{tc.get('name')}: {args}] ({tc.get('id')})")
+    if info := _result_info(m):
+        parts.append(_single_line(info, PREVIEW_CHARS))
     if not parts:
         return "(empty)"
     return " ".join(parts)
@@ -454,10 +471,12 @@ def _cmd_history(g: Graph, args: argparse.Namespace) -> None:
     for idx, n in indexed:
         op_col = f"{n.op} ({names.get(n.agent_id, n.agent_id)})" if n.agent_id != a.id else n.op
         tree_col = n.tree_sha[:8] if n.tree_sha else "-"
+        gaps = n.meta.get("gaps")
+        warning = f"\tgap: {'; '.join(gaps)}" if gaps else ""
         print(
             f"{idx}\t{n.sha[:8]}\t{op_col}\t{n.state.value}\t"
             f"{len(n.message_shas)}\t{tree_col}\t{n.usage.total_tokens:,} tok\t"
-            f"{_fmt_rel(n.ts, t0)}"
+            f"{_fmt_rel(n.ts, t0)}{warning}"
         )
 
 
@@ -486,6 +505,7 @@ def _cmd_messages(g: Graph, args: argparse.Namespace) -> None:
                     "text": m.text,
                     "tool_calls": list(m.all_tool_calls),
                     "call_id": m.call_id,
+                    "outcome": m.outcome,
                     "usage": _usage_dict(m.usage),
                     **({"reasoning_items": list(m.reasoning_items)} if m.reasoning_items else {}),
                 }
@@ -504,8 +524,9 @@ def _cmd_messages(g: Graph, args: argparse.Namespace) -> None:
         if m.text:
             print(m.text)
         for tc in m.all_tool_calls:
-            cmd = str(tc.get("command", ""))
-            print(f"[bash]\n{cmd}")
+            print(f"[{tc.get('name')}] ({tc.get('id')})\n{_call_input(tc)}")
+        if info := _result_info(m):
+            print(info)
         if args.reasoning and m.reasoning_items:
             print("[reasoning]")
             for item in m.reasoning_items:
@@ -555,7 +576,7 @@ def _cmd_events(g: Graph, args: argparse.Namespace) -> None:
 
 def _cmd_files(g: Graph, args: argparse.Namespace) -> None:
     a = _resolve_agent(g, args.agent)
-    explicit_at = args.at is not None and args.at.lower() != "head"
+    explicit_at = args.at is not None
     node = _resolve_node(a, args.at)
     tree, wd = _node_files(a, node, explicit_at=explicit_at)
 
@@ -584,7 +605,7 @@ def _cmd_files(g: Graph, args: argparse.Namespace) -> None:
 
 def _cmd_file(g: Graph, args: argparse.Namespace) -> None:
     a = _resolve_agent(g, args.agent)
-    explicit_at = args.at is not None and args.at.lower() != "head"
+    explicit_at = args.at is not None
     node = _resolve_node(a, args.at)
     tree, wd = _node_files(a, node, explicit_at=explicit_at)
 
@@ -806,10 +827,12 @@ def _cmd_grep(g: Graph, args: argparse.Namespace) -> None:
             if rx.search(ln):
                 record("messages", agent_name, loc, ln)
         for tc in m.all_tool_calls:
-            cmd = str(tc.get("command", ""))
-            for ln in cmd.splitlines():
-                if rx.search(ln):
-                    record("messages", agent_name, loc, f"[bash] {ln}")
+            label = f"[{tc.get('name')}] ({tc.get('id')})"
+            for idx, ln in enumerate(_call_input(tc).splitlines() or [""]):
+                if rx.search(ln) or (idx == 0 and rx.search(label)):
+                    record("messages", agent_name, loc, f"{label} {ln}")
+        if (info := _result_info(m)) and rx.search(info):
+            record("messages", agent_name, loc, info)
 
     if "messages" in sources:
         for a in agents:
@@ -908,6 +931,74 @@ def _cmd_grep(g: Graph, args: argparse.Namespace) -> None:
     sys.exit(0 if total_found > 0 else 1)
 
 
+def _cmd_offline(g: Graph, args: argparse.Namespace) -> None:
+    cmd = args.subcmd
+    if cmd == "append":
+        node = _resolve_agent(g, args.agent).append(
+            args.command,
+            sys.stdin.read(),
+            tool=args.tool,
+            input=args.input,
+            call_id=args.call_id,
+            assistant=args.assistant,
+            exit_code=args.exit_code,
+            cwd=args.cwd,
+            outcome=args.outcome,
+            snapshot_workdir=args.snapshot_workdir,
+            source_id=args.source_id,
+            gaps=args.gap,
+        )
+        print(json.dumps({"sha": node.sha}) if args.json else node.sha)
+    elif cmd == "checkpoint":
+        if args.action == "show":
+            data = g.get_checkpoint(args.ref)
+            print(json.dumps(data, indent=None if args.json else 2))
+            return
+        sha = g.checkpoint(include_external=args.include_external)
+        print(json.dumps({"sha": sha}) if args.json else sha)
+    elif cmd == "checkpoints":
+        rows = g.checkpoints()
+        if args.json:
+            print(json.dumps(rows))
+        else:
+            print("SHA\tEVENT_SEQ\tCREATED_AT")
+            for row in rows:
+                print(f"{row['sha']}\t{row['event_seq']}\t{row['created_at']}")
+    elif cmd == "workspaces":
+        groups = g.workspaces()
+        if args.json:
+            print(json.dumps({str(path): ids for path, ids in groups.items()}))
+        else:
+            print("WORKDIR\tAGENTS\tHEAD_TREE")
+            for path, ids in groups.items():
+                agents = [g.agent(aid) for aid in ids]
+                trees = {agent.head.tree_sha for agent in agents}
+                tree = trees.pop() if len(trees) == 1 else "mixed"
+                print(f"{path}\t{', '.join(a.name for a in agents)}\t{tree or '-'}")
+    elif cmd == "fork":
+        branch = g.fork(at=args.at, into=args.into)
+        print(json.dumps({"dir": str(branch.dir)}) if args.json else branch.dir)
+    elif cmd == "fork-agent":
+        agent = _resolve_agent(g, args.agent)
+        node = _resolve_node(agent, args.at)
+        child = agent.fork(
+            at=node.sha,
+            name=args.name,
+            task=args.task,
+            profile=args.profile,
+            key=args.key,
+            workdir=args.workdir,
+            inherit_watches=args.inherit_watches,
+        )
+        result = {
+            "id": child.id,
+            "name": child.name,
+            "head": child.head.sha,
+            "workdir": str(child.workdir),
+        }
+        print(json.dumps(result) if args.json else child.id)
+
+
 # ---- argparse builder & entrypoint ----
 
 
@@ -917,10 +1008,56 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="spawnflow graph",
-        description="Read-only inspection of a saved spawnflow Graph directory on disk.",
+        description="Inspect a saved graph, append results, checkpoint or fork from history.",
     )
     p.add_argument("dir", help="Path to the saved Graph directory")
     sub = p.add_subparsers(dest="subcmd", required=True)
+
+    cp = sub.add_parser(
+        "checkpoint", parents=[common], help="Capture offline, or show a checkpoint"
+    )
+    cp.add_argument("action", nargs="?", choices=["show"], help="Show a saved checkpoint by SHA")
+    cp.add_argument("ref", nargs="?", help="Checkpoint SHA or unique prefix for show")
+    cp.add_argument(
+        "--include-external",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help="Also capture this external workdir (repeat per root)",
+    )
+    sub.add_parser("checkpoints", parents=[common], help="List published checkpoints")
+    sub.add_parser("workspaces", parents=[common], help="List shared workdirs and saved head trees")
+    fork = sub.add_parser("fork", parents=[common], help="Restore a team into a new graph")
+    fork.add_argument("--at", required=True, help="Checkpoint SHA or unique prefix")
+    fork.add_argument("--into", required=True, help="New graph directory (must not exist)")
+    fa = sub.add_parser("fork-agent", parents=[common], help="Branch one saved node in this graph")
+    fa.add_argument("agent", help="Agent id or name")
+    fa.add_argument("--at", required=True, help="Saved node SHA prefix, head, root, or <sha>~N")
+    fa.add_argument("--name", help="New agent name")
+    fa.add_argument("--task", help="Append this user task")
+    fa.add_argument("--profile", help="Override parent profile")
+    fa.add_argument("--workdir", help="New or empty workspace directory")
+    fa.add_argument("--key", help="Idempotency key scoped to the parent")
+    fa.add_argument("--inherit-watches", action="store_true", help="Copy parent watches")
+
+    ap = sub.add_parser(
+        "append", parents=[common], help="Record a completed tool's output from stdin"
+    )
+    ap.add_argument("agent", help="Agent id or name")
+    kind = ap.add_mutually_exclusive_group(required=True)
+    kind.add_argument("--command", help="Already executed Bash command (never run here)")
+    kind.add_argument("--tool", help="Tool name; requires --input")
+    ap.add_argument("--input", type=json.loads, help="Tool input as JSON")
+    ap.add_argument("--call-id", help="Original tool call ID")
+    ap.add_argument("--assistant", default="", help="Visible assistant text before this call")
+    ap.add_argument("--exit-code", type=int, help="Observed process exit code")
+    ap.add_argument("--cwd", help="Workspace-relative working directory")
+    ap.add_argument(
+        "--outcome", type=json.loads, help="Additional result metadata as a JSON object"
+    )
+    ap.add_argument("--source-id", help="Agent-scoped retry key")
+    ap.add_argument("--gap", action="append", help="Reason for incomplete capture (repeatable)")
+    ap.add_argument("--no-snapshot", dest="snapshot_workdir", action="store_false", default=None)
 
     sub.add_parser("tree", parents=[common], help="Indented tree of agents")
 
@@ -1015,9 +1152,20 @@ def main(argv: list[str] | None = None) -> None:
 
     parser = _build_parser()
     args = parser.parse_args(raw)
-    g = _open_graph(args.dir)
-
     cmd = args.subcmd
+    if cmd == "checkpoint" and args.action == "show" and (not args.ref or args.include_external):
+        parser.error("checkpoint show requires a SHA and does not accept --include-external")
+    if cmd == "append" and (args.tool is not None) != (args.input is not None):
+        parser.error("--tool and --input must be used together")
+    writes = cmd in ("append", "fork", "fork-agent") or (cmd == "checkpoint" and not args.action)
+    if cmd in ("append", "checkpoint", "checkpoints", "workspaces", "fork", "fork-agent"):
+        try:
+            _cmd_offline(_open_graph(args.dir, readonly=not writes), args)
+        except (KeyError, ValueError, RuntimeError, OSError) as exc:
+            _die(str(exc))
+        return
+
+    g = _open_graph(args.dir)
     if cmd == "tree":
         _cmd_tree(g, args)
     elif cmd == "agents":

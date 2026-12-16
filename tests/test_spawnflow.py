@@ -794,6 +794,9 @@ def test_acp_harness_jsonrpc_handshake_and_prompt(tmp_path: Path) -> None:
         "    elif method == 'session/new':\n"
         "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': 'acp_s1'}}), flush=True)\n"
         "    elif method == 'session/prompt':\n"
+        "        prompt = msg['params']['prompt'][0]['text']\n"
+        "        assert prompt.count('spawnflow --help') == 1\n"
+        "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'update':{'content':{'type':'text','text':prompt.split('Task:\\n')[-1] + ': '}}}}), flush=True)\n"
         "        # Request permission from client, then run spawnflow put and stream chunks\n"
         "        print(json.dumps({'jsonrpc': '2.0', 'id': 99, 'method': 'session/request_permission', 'params': {'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}]}}), flush=True)\n"
         "        perm = json.loads(sys.stdin.readline())\n"
@@ -814,17 +817,25 @@ def test_acp_harness_jsonrpc_handshake_and_prompt(tmp_path: Path) -> None:
 
     assert g.get("acp/done") == "true"
     assert root.meta["acp_session_id"] == "acp_s1"
-    assert root.last_message == "hello acp"
+    assert root.last_message == "Run via ACP: hello acp"
+    root.inject("Another task")
+    flow.run(g)
+    assert root.last_message == "Another task: hello acp"
 
 
 def test_spawnflow_exec_records_node_and_snapshot(tmp_path: Path) -> None:
-    """`spawnflow exec` runs through Flow's BashRunner and commits a real `Node` with workspace snapshot."""
+    """The native stream owns the outer call; nested exec must not append it twice."""
     fake_cli = tmp_path / "fake_exec_cli.py"
     fake_cli.write_text(
         "#!/usr/bin/env python3\n"
         "import json, subprocess\n"
-        "res = subprocess.run(['spawnflow', 'exec', 'echo recorded > out.txt && echo done'], capture_output=True, text=True, check=True)\n"
+        "cmd = 'echo recorded >> out.txt && echo done'\n"
+        "tool = dict(type='tool_use', name='Bash', id='outer', input={'command': f'spawnflow exec \"{cmd}\"'})\n"
+        "print(json.dumps(dict(type='assistant', message=dict(content=[tool]))))\n"
+        "res = subprocess.run(['spawnflow', 'exec', cmd], capture_output=True, text=True, check=True)\n"
         "assert res.stdout.strip() == 'done'\n"
+        "result = dict(type='tool_result', tool_use_id='outer', content=res.stdout)\n"
+        "print(json.dumps(dict(type='user', message=dict(content=[result]))))\n"
         "print(json.dumps({'type': 'result', 'session_id': 's_exec', 'result': 'exec-ok', 'total_cost_usd': 0.01, 'usage': {'input_tokens': 10, 'output_tokens': 5}}))\n",
         encoding="utf-8",
     )
@@ -840,6 +851,7 @@ def test_spawnflow_exec_records_node_and_snapshot(tmp_path: Path) -> None:
     assert root.last_message == "exec-ok"
     step_nodes = [n for n in root.nodes if n.op == "step"]
     assert len(step_nodes) == 2
+    assert root.messages(at=step_nodes[0].sha)[-1].call_id == "outer"
     assert root.read_file("out.txt", at=step_nodes[0].sha) == "recorded\n"
 
 
@@ -963,32 +975,18 @@ def test_compact_skips_external_cli_harness(tmp_path: Path) -> None:
     assert not called
 
 
-def test_external_harness_preserves_custom_profile_system(tmp_path: Path) -> None:
-    """Custom `AgentProfile.system` (and suffixes after `DEFAULT_PROMPT`) must not be dropped."""
-    from spawnflow.flow import DEFAULT_PROMPT
-    from spawnflow.graph.types import Message
-    from spawnflow.harness.base import TurnContext, _new_user_prompt
+def test_external_harness_preserves_custom_profile_system() -> None:
+    """Legacy strings are literal instructions, not markers to split on."""
+    from spawnflow import DEFAULT_PROMPT, ShellHarness
 
-    def _ctx(system: str) -> TurnContext:
-        return TurnContext(
-            agent_id="a_123",
-            name="peer_0",
-            profile="peer",
-            workdir=tmp_path,
-            system=system,
-            env={},
-            bin_dir=tmp_path,
-            messages=[Message(sha="0", role="user", text="Solve the task.")],
-        )
-
-    # 1. Pure custom system prompt replaces EXTERNAL_PREAMBLE cleanly
-    custom = _new_user_prompt(_ctx("Custom peer prompt with forum/ and graph."), is_first=True)
-    assert "Custom peer prompt with forum/ and graph." in custom
-    assert "spawnflow watch" not in custom
-    assert "Task:\nSolve the task." in custom
-
-    # 2. Default prompt + suffix keeps EXTERNAL_PREAMBLE and preserves the suffix
-    extended = _new_user_prompt(_ctx(f"{DEFAULT_PROMPT}\n\nExtra peer rules."), is_first=True)
-    assert "You are running as agent `peer_0`" in extended
-    assert "Extra peer rules." in extended
-    assert "Task:\nSolve the task." in extended
+    text = (
+        "You are an autonomous coding agent with a single tool: `bash`.\n"
+        "Custom peer prompt with forum/ and graph. Avoid writing brittle keyword heuristics.\n"
+        "Extra peer rules. <available_skills>"
+    )
+    profile = AgentProfile(harness=ShellHarness.codex(), system=DEFAULT_PROMPT + text)
+    preview = profile.preview_prompt("Solve the task.")
+    assert preview.prompt.count(text) == 1
+    assert preview.prompt.endswith("Task:\nSolve the task.")
+    assert "spawnflow --help" in preview.instructions
+    assert "spawnflow watch" not in preview.instructions

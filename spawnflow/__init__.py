@@ -14,6 +14,7 @@ from .graph import (
     Usage,
     Watch,
 )
+from .guidance import Guidance, PromptPreview
 from .harness import (
     ACPHarness,
     AnthropicClient,
@@ -29,6 +30,7 @@ from .harness import (
     LLMResponse,
     LocalBashRunner,
     OpenAIClient,
+    ShellHarness,
     TurnContext,
     TurnResult,
 )
@@ -43,6 +45,7 @@ from .hooks import (
     Stop,
     WatchWake,
 )
+from .query import llm_query
 from .server import Server
 from .skills import Skill, bundled_skill_dir, discover_skills, format_skills_prompt, parse_skill
 from .stream import Stream
@@ -68,6 +71,7 @@ __all__ = [
     "Event",
     "Flow",
     "Graph",
+    "Guidance",
     "Harness",
     "LLMClient",
     "LLMResponse",
@@ -81,7 +85,9 @@ __all__ = [
     "NodeState",
     "ObjectStore",
     "OpenAIClient",
+    "PromptPreview",
     "Server",
+    "ShellHarness",
     "Skill",
     "Snapshot",
     "Stop",
@@ -98,6 +104,7 @@ __all__ = [
     "discover_skills",
     "format_skills_prompt",
     "graph_svg",
+    "llm_query",
     "parse_skill",
     "render_gif",
     "step_svg",

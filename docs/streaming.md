@@ -25,7 +25,7 @@ Hooks enforce policy and wake agents. Implement any subset of these 5 methods:
 
 ### Built-in hooks
 
-- **`Budget(tokens=..., usd=..., seconds=..., turns=..., scope=...)`**: stops the stream (or idles a scoped subtree) when any cap is hit. Includes `llm_query` usage in global `g.usage()`.
+- **`Budget(tokens=..., usd=..., seconds=..., turns=..., root=...)`**: stops a scheduled round when any cap is hit. `turns` counts harness rounds closed by `commit_step`, not individual model responses or recorded tool batches. Each in-flight round reserves a slot in the graph or subtree budget until it commits or is cancelled. Only the worker taking the last slot receives the turn warning. A spent token or dollar cap allows one wrap-up round. `llm_query` is charged to the calling agent; a whole-graph budget also includes usage with no agent.
 - **`Compact(max_tokens=80_000, max_chars=..., max_messages=..., keep_head=1, keep_recent=6)`**: losslessly summarizes older turns via `flow.llm_query` in `before_step` without splitting `(assistant, tool)` pairs or losing prior snapshots.
 - **`MaxDepth(n)`**: blocks `spawnflow spawn` deeper than `n`.
 - **`MaxChildren(n)`**: caps children per parent agent.

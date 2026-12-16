@@ -1,5 +1,10 @@
 """CLI subpackage (`spawnflow` entrypoint)."""
 
-from .main import main
+# Shared by the managed Claude preset, plugin hook and Engine ingestion guard.
+CLAUDE_DELEGATION_TOOLS = ("Agent", "Task", "TeamCreate", "TeamDelete", "SendMessage")
 
-__all__ = ["main"]
+
+def main(argv=None):
+    from .main import main as run
+
+    return run(argv)

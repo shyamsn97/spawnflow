@@ -2,16 +2,41 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ..graph import Message, ObjectStore, Usage
+from .history import project_history
+
+DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5"
 
 
 class BadRequestError(Exception):
     """Raised when the provider rejects the request payload (HTTP 400)."""
+
+
+async def _create(sdk: Any, create: Any, **kwargs: Any) -> Any:
+    """Provider error bodies can echo API keys. Only report the failure type and status."""
+    try:
+        return await create(**kwargs)
+    except sdk.BadRequestError as exc:
+        if (
+            getattr(exc, "code", "") == "context_length_exceeded"
+            or "prompt is too long" in str(exc).lower()
+        ):
+            raise ValueError(
+                "History exceeds the model's context limit; edit the context before retrying"
+            ) from None
+        raise BadRequestError(f"{sdk.__name__} rejected the request (HTTP 400)") from None
+    except sdk.APIStatusError as exc:
+        raise RuntimeError(
+            f"{sdk.__name__} {type(exc).__name__} (HTTP {exc.status_code})"
+        ) from None
 
 
 @dataclass(frozen=True)
@@ -38,8 +63,22 @@ class LLMClient(Protocol):
         messages: list[Message],
         tools: list[dict[str, Any]],
         *,
-        store: ObjectStore,
+        store: ObjectStore | None,
     ) -> LLMResponse: ...
+
+
+async def one_shot(
+    client: LLMClient,
+    prompt: str,
+    *,
+    model: str,
+    system: str = "",
+    store: ObjectStore | None = None,
+) -> LLMResponse:
+    """Complete a single user message without tools. The caller owns the client and usage."""
+    return await client.complete(
+        model, system, [Message(sha="", role="user", text=prompt)], [], store=store
+    )
 
 
 def _parse_bash_args(raw_args: str | None, tc_id: str) -> dict[str, Any]:
@@ -56,25 +95,22 @@ def _parse_bash_args(raw_args: str | None, tc_id: str) -> dict[str, Any]:
     }
 
 
-def _to_responses_input(messages: list[Message], store: ObjectStore) -> list[dict[str, Any]]:
+def _to_responses_input(messages: list[Message], store: ObjectStore | None) -> list[dict[str, Any]]:
     """Serialize frozen `Message`s to OpenAI Responses API input items (preserving reasoning)."""
     items: list[dict[str, Any]] = []
-    for m in messages:
+    for m in project_history(messages):
         if m.role == "assistant":
             for r_item in m.reasoning_items:
                 items.append(dict(r_item))
             if m.text:
                 items.append({"role": "assistant", "content": m.text})
             for tc in m.all_tool_calls:
-                args: dict[str, Any] = {"command": tc["command"]}
-                if tc.get("timeout") is not None:
-                    args["timeout"] = tc["timeout"]
                 items.append(
                     {
                         "type": "function_call",
                         "call_id": tc["id"],
                         "name": "bash",
-                        "arguments": json.dumps(args),
+                        "arguments": json.dumps(tc["input"]),
                     }
                 )
         elif m.role == "tool":
@@ -95,23 +131,20 @@ def _to_responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _to_openai_messages(
-    system: str, messages: list[Message], store: ObjectStore
+    system: str, messages: list[Message], store: ObjectStore | None
 ) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = [{"role": "system", "content": system}]
-    for m in messages:
+    out: list[dict[str, Any]] = [{"role": "system", "content": system}] if system else []
+    for m in project_history(messages):
         if m.role == "assistant":
             msg: dict[str, Any] = {"role": "assistant", "content": m.text or ""}
             if m.all_tool_calls:
                 msg["tool_calls"] = []
                 for tc in m.all_tool_calls:
-                    args: dict[str, Any] = {"command": tc["command"]}
-                    if tc.get("timeout") is not None:
-                        args["timeout"] = tc["timeout"]
                     msg["tool_calls"].append(
                         {
                             "id": tc["id"],
                             "type": "function",
-                            "function": {"name": "bash", "arguments": json.dumps(args)},
+                            "function": {"name": "bash", "arguments": json.dumps(tc["input"])},
                         }
                     )
             out.append(msg)
@@ -162,7 +195,7 @@ class OpenAIClient:
         messages: list[Message],
         tools: list[dict[str, Any]],
         *,
-        store: ObjectStore,
+        store: ObjectStore | None,
     ) -> LLMResponse:
         if self.api == "responses":
             return await self._complete_responses(model, system, messages, tools, store=store)
@@ -175,7 +208,7 @@ class OpenAIClient:
         messages: list[Message],
         tools: list[dict[str, Any]],
         *,
-        store: ObjectStore,
+        store: ObjectStore | None,
     ) -> LLMResponse:
         kwargs: dict[str, Any] = {
             "model": model,
@@ -188,10 +221,7 @@ class OpenAIClient:
             kwargs["tools"] = _to_responses_tools(tools)
         if self.reasoning_effort:
             kwargs["reasoning"] = {"effort": self.reasoning_effort}
-        try:
-            resp = await self._client.responses.create(**kwargs)
-        except self._openai.BadRequestError as exc:
-            raise BadRequestError(str(exc)) from exc
+        resp = await _create(self._openai, self._client.responses.create, **kwargs)
 
         texts: list[str] = []
         tcs: list[dict[str, Any]] = []
@@ -266,7 +296,7 @@ class OpenAIClient:
         messages: list[Message],
         tools: list[dict[str, Any]],
         *,
-        store: ObjectStore,
+        store: ObjectStore | None,
     ) -> LLMResponse:
         payload = _to_openai_messages(system, messages, store)
         kwargs: dict[str, Any] = {"model": model, "messages": payload}
@@ -274,10 +304,7 @@ class OpenAIClient:
             kwargs["tools"] = tools
         if self.reasoning_effort:
             kwargs["reasoning_effort"] = self.reasoning_effort
-        try:
-            resp = await self._client.chat.completions.create(**kwargs)
-        except self._openai.BadRequestError as exc:
-            raise BadRequestError(str(exc)) from exc
+        resp = await _create(self._openai, self._client.chat.completions.create, **kwargs)
 
         choice_obj = resp.choices[0]
         choice = choice_obj.message
@@ -291,8 +318,10 @@ class OpenAIClient:
         if u and getattr(u, "prompt_tokens_details", None):
             cached = int(getattr(u.prompt_tokens_details, "cached_tokens", 0) or 0)
         usage = Usage(
-            input_tokens=int(getattr(u, "prompt_tokens", 0) or 0),
-            output_tokens=int(getattr(u, "completion_tokens", 0) or 0),
+            input_tokens=int(getattr(u, "prompt_tokens", 0) or getattr(u, "input_tokens", 0) or 0),
+            output_tokens=int(
+                getattr(u, "completion_tokens", 0) or getattr(u, "output_tokens", 0) or 0
+            ),
             cached_tokens=cached,
         )
         incomplete = getattr(choice_obj, "finish_reason", None) == "length"
@@ -305,39 +334,33 @@ class OpenAIClient:
         )
 
 
-def _to_anthropic_messages(messages: list[Message], store: ObjectStore) -> list[dict[str, Any]]:
+def _to_anthropic_messages(
+    messages: list[Message], store: ObjectStore | None
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for m in messages:
+    for m in project_history(messages):
         if m.role == "assistant":
             blocks: list[dict[str, Any]] = []
             if m.text:
                 blocks.append({"type": "text", "text": m.text})
             for tc in m.all_tool_calls:
-                inp: dict[str, Any] = {"command": tc["command"]}
-                if tc.get("timeout") is not None:
-                    inp["timeout"] = tc["timeout"]
                 blocks.append(
                     {
                         "type": "tool_use",
                         "id": tc["id"],
                         "name": "bash",
-                        "input": inp,
+                        "input": tc["input"],
                     }
                 )
-            out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
+            if blocks:
+                out.append({"role": "assistant", "content": blocks})
         elif m.role == "tool":
-            out.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": m.call_id or "call_0",
-                            "content": m.text,
-                        }
-                    ],
-                }
-            )
+            if out[-1]["role"] != "user":
+                out.append({"role": "user", "content": []})
+            result = {"type": "tool_result", "tool_use_id": m.call_id, "content": m.text}
+            if (getattr(m, "outcome", None) or {}).get("status") == "error":
+                result["is_error"] = True
+            out[-1]["content"].append(result)
         else:
             out.append({"role": "user", "content": m.text})
     return out
@@ -380,7 +403,7 @@ class AnthropicClient:
         messages: list[Message],
         tools: list[dict[str, Any]],
         *,
-        store: ObjectStore,
+        store: ObjectStore | None,
     ) -> LLMResponse:
         anth_tools = [
             {
@@ -398,10 +421,7 @@ class AnthropicClient:
         }
         if anth_tools:
             kwargs["tools"] = anth_tools
-        try:
-            resp = await self._client.messages.create(**kwargs)
-        except self._anthropic.BadRequestError as exc:
-            raise BadRequestError(str(exc)) from exc
+        resp = await _create(self._anthropic, self._client.messages.create, **kwargs)
 
         texts: list[str] = []
         tcs: list[dict[str, Any]] = []
@@ -433,29 +453,67 @@ class AnthropicClient:
         )
 
 
-def build_client(model: str, *, reasoning_effort: str | None = None) -> LLMClient:
-    if os.environ.get("OPENAI_BASE_URL"):
-        return OpenAIClient(reasoning_effort=reasoning_effort)
+def build_client(
+    model: str, *, reasoning_effort: str | None = None, timeout: float | None = None
+) -> LLMClient:
+    """Select the wire protocol by endpoint and model, independent of installed SDKs."""
+    openai_base = os.environ.get("OPENAI_BASE_URL")
     anth_base = os.environ.get("ANTHROPIC_BASE_URL")
-    if anth_base:
+    anth_key = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
+    if not openai_base and model.lower().startswith("claude"):
+        if not anth_key:
+            raise RuntimeError("ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN is required")
+        return AnthropicClient(timeout=120.0 if timeout is None else timeout)
+    if not openai_base and anth_base:
+        # Non-Claude BYOM models use the gateway's Chat Completions endpoint.
+        # Never let the SDK pick up OPENAI_API_KEY for this unrelated host.
+        base = anth_base.rstrip("/")
+        return OpenAIClient(
+            api_key=anth_key or "unused",
+            base_url=base if base.endswith("/v1") else f"{base}/v1",
+            reasoning_effort=reasoning_effort,
+            timeout=timeout,
+        )
+    if not os.environ.get("OPENAI_API_KEY"):
+        raise RuntimeError("OPENAI_API_KEY is required")
+    return OpenAIClient(reasoning_effort=reasoning_effort, timeout=timeout)
+
+
+def _default_model() -> str:
+    if model := os.environ.get("SPAWNFLOW_LLM_MODEL"):
+        return model
+    if not os.environ.get("OPENAI_API_KEY") and (
+        os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    ):
+        return DEFAULT_ANTHROPIC_MODEL
+    return DEFAULT_OPENAI_MODEL
+
+
+def direct_llm_query(
+    prompt: str,
+    *,
+    model: str | None = None,
+    system: str = "",
+    timeout: float = 120.0,
+) -> tuple[str, Usage]:
+    """Synchronous host query. Never route back through SPAWNFLOW_URL."""
+    target = model or _default_model()
+
+    async def run() -> tuple[str, Usage]:
+        client = build_client(target, timeout=timeout)
         try:
-            import anthropic  # noqa: F401
-        except ImportError:
-            base = anth_base.rstrip("/")
-            if not base.endswith("/v1"):
-                base = f"{base}/v1"
-            key = (
-                os.environ.get("ANTHROPIC_AUTH_TOKEN")
-                or os.environ.get("ANTHROPIC_API_KEY")
-                or "unused"
-            )
-            return OpenAIClient(
-                api_key=key,
-                base_url=base,
-                reasoning_effort=reasoning_effort,
-                api="chat",
-            )
-        return AnthropicClient()
-    if model.startswith("claude"):
-        return AnthropicClient()
-    return OpenAIClient(reasoning_effort=reasoning_effort)
+            # Bound the whole request, including any SDK retries.
+            async with asyncio.timeout(timeout):
+                response = await one_shot(client, prompt, model=target, system=system)
+            return response.text, response.usage
+        finally:
+            if close := getattr(client, "aclose", None):
+                await close()
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(run())
+    # Synchronous callers in a notebook or event loop cannot nest asyncio.run().
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, run()).result()

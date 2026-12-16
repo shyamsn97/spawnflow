@@ -5,7 +5,7 @@
   <a href="https://github.com/shyamsn97/spawnflow/pkgs/container/spawnflow"><img src="https://img.shields.io/badge/ghcr.io-spawnflow-2496ED?logo=docker&logoColor=white" alt="Docker" /></a>
 </p>
 
-**spawnflow is a graph-native, bash-native runtime for multi-agent systems.** Every agent has a single tool (`bash`) and lives in a durable 2-state graph (`RUNNING ↔ IDLE`) backed by a content-addressed filesystem store. Agents spawn children, coordinate through atomic KV claims and direct messages, invoke host tools (including built-in `llm_query`), and branch from any historical snapshot via zero-copy `fork()`.
+**spawnflow is a graph-native, bash-native runtime for multi-agent systems.** The Spawnflow Engine handles all delegation and orchestration. Agents use Bash or a coding harness's native local tools, coordinate through atomic KV claims and direct messages, and fork from saved history.
 
 <table>
 <tr>
@@ -28,7 +28,7 @@
 </td>
 <td width="50%" valign="top">
 <a href="examples/shepherd/"><img src="docs/static/graphs/shepherd.gif" alt="Zero-copy forks branch from an earlier snapshot" width="100%" /></a>
-<br /><b>Rewind and fork.</b> Branch any agent from any historical snapshot via <code>agent.fork(at=sha)</code> with isolated workspaces and zero context replay.
+<br /><b>Rewind and fork.</b> Use <code>agent.fork(at=sha)</code> to start a fresh session with the selected history and a separate copy of its saved files.
 <br /><a href="examples/shepherd/shepherd.py"><code>examples/shepherd/shepherd.py</code></a>
 </td>
 </tr>
@@ -50,7 +50,7 @@ Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` for the models you use.
 
 ## Quickstart
 
-A `Graph` holds agents, snapshots, and a shared KV store on disk. A `Flow` drives `RUNNING` agents with a single `bash` tool until all agents are `IDLE` (or a hook stops the stream).
+A `Graph` holds agents, snapshots, and a shared KV store on disk. A `Flow` submits the run to the Engine. These profiles use the default single-tool `bash` harness.
 
 ```python
 from pathlib import Path
@@ -77,9 +77,26 @@ flow.run(g, consumers=[LiveTree()])
 print(g.format_tree())
 ```
 
+### Sharing results
+
+Use `put`, `get` and `list` for shared text. Give related entries the same ID
+so agents can browse scores without loading every solution:
+
+```python
+g.put("solutions/t01", "answer = 42\n")
+g.put("scores/t01", "0.81")
+print(g.list("scores/"))
+print(g.get("solutions/t01"))
+```
+
+These are ordinary keys, not a required schema. An agent fork shares the same
+keys. A [graph fork](docs/node_model.md#graph-checkpoints) gets an independent
+copy as of the checkpoint. Keep binary or large artifacts in files; a path
+stored as text does not copy the file.
+
 ### Streaming, Steering, and Forking
 
-Use `flow.stream(g, until=...)` to observe durable `Event`s as they land, inject messages, or fork any agent from any snapshot:
+Use `flow.stream(g, until=...)` to observe durable `Event`s as they land, inject messages, or fork an agent from a saved snapshot:
 
 ```python
 import asyncio
@@ -107,15 +124,16 @@ asyncio.run(main())
 
 ## Inside an Agent's `bash`
 
-Every agent has one tool (`bash`) and a pre-installed `spawnflow` CLI bridged to the live `Graph`:
+Use the `spawnflow` CLI on `PATH` to reach the live Engine. Launch every subagent with `spawnflow spawn`, a live Engine-bound Python call (`g.spawn(..., parent=agent)` or `agent.fork(...)`), or the [Claude plugin](#claude-code-plugin) MCP tools. Never use a host's native subagent tools.
 
 | Command                                                                      | What it does                                                                                |
 | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | `spawnflow idle`                                                             | Transition to `IDLE` (0 tokens) when finished or waiting on children/peers                  |
-| `spawnflow spawn [--fork] [--shared-workdir] [--key K] [--profile P] <task>` | Spawn a child agent (idempotent on `--key`; `--fork` clones your current context zero-copy) |
+| `spawnflow spawn [--fork [--at SHA]] [--key K] [--profile P] <task>`        | Start fresh or fork from your history. Reuse the same key on retries to get the same child. |
+| `spawnflow wait <id\|name>`                                                 | Wait for a child to become `IDLE` or `DONE`                                                 |
 | `spawnflow status`                                                           | List all agents (`id`, `name`, `profile`, `state`, `workdir`)                               |
 | `spawnflow send <id\|name> <msg>`                                            | Send a message to an agent (wakes it if `IDLE`)                                             |
-| `spawnflow put <key-or-prefix/> [--if-absent] <val>`                         | Write to shared KV (trailing `/` appends; `--if-absent` for atomic claims)                  |
+| `spawnflow put <key-or-prefix/> [--if-absent] [text]`                        | Share text from arguments or stdin (trailing `/` appends; `--if-absent` claims a key)       |
 | `spawnflow get <key>` / `spawnflow list [prefix]`                            | Read shared KV                                                                              |
 | `spawnflow watch <prefix> [--match STR]` / `spawnflow unwatch <prefix>`      | Opt-in wake when matching KV keys are written                                               |
 | `spawnflow ctx` / `spawnflow drop <i>` / `spawnflow replace <i> <text>`      | Inspect or losslessly edit your own context window                                          |
@@ -137,22 +155,42 @@ flow = Flow(
 )
 ```
 
-## External Harnesses (`ClaudeCodeDriver`, `CodexDriver`, `ACPDriver`)
+## External harnesses
 
-Mix external CLI/ACP coding agents with built-in bash agents in the same `Flow` — every driver gets `SPAWNFLOW_URL`, `SPAWNFLOW_AGENT_ID`, and `spawnflow` on `PATH`:
+Mix managed coding CLIs with Bash agents in the same `Flow`:
 
 ```python
-from spawnflow import ACPDriver, AgentProfile, ClaudeCodeDriver, CodexDriver, Flow
+from spawnflow import ACPHarness, AgentProfile, Flow, ShellHarness
 
 flow = Flow(
     profiles={
-        "lead": AgentProfile(driver=ClaudeCodeDriver()),
-        "coder": AgentProfile(driver=CodexDriver()),
-        "acp": AgentProfile(driver=ACPDriver(["claude-code-acp"])),
-        "fast": AgentProfile(model="gpt-5.4-mini"),  # built-in bash driver
+        "lead": AgentProfile(harness=ShellHarness.claude()),
+        "coder": AgentProfile(harness=ShellHarness.codex()),
+        "acp": AgentProfile(harness=ACPHarness(["claude-code-acp"])),
+        "fast": AgentProfile(model="gpt-5.4-mini"),
     }
 )
 ```
+
+Managed Claude Code disables native delegation, Codex is asked to disable `multi_agent` and `multi_agent_v2`, and Pi runs with `--no-extensions`. The adapters capture visible native tool calls and results. These controls are not a sandbox for arbitrary processes or custom CLIs.
+
+### Claude Code plugin
+
+With `spawnflow` installed on `PATH`, start in the workspace you want to track. Use a new graph directory and the absolute path to this checkout's [local plugin](plugins/claude):
+
+```bash
+(
+  eval "$(spawnflow up /tmp/new-run --default-harness claude)"
+  claude --plugin-dir /absolute/path/to/plugins/claude
+  spawnflow down
+)
+```
+
+Capture starts with the first prompt; `/spawnflow:run` is optional. The plugin denies native `Agent` and `Task` calls before execution without starting a replacement. Use `spawnflow_spawn` or `spawnflow_fork` with a task and a stable key, then `spawnflow_send` or `spawnflow_wait`. These MCP tools use the same Engine as the [CLI](docs/cli.md).
+
+Try the [Claude-to-Bash handoff](examples/graph/08_claude_plugin.py) with `uv run --frozen python examples/graph/08_claude_plugin.py` (requires Claude Code sign-in; usage may be billed). Claude delegates a file hash to a Spawnflow worker and exits. A Bash fork verifies the saved file against the worker's reply, even after the original file changes. [Run details and local test](docs/cli.md#claude-to-bash-handoff).
+
+Tracked runs snapshot workspaces by default, including external checkouts and eligible untracked files. Use `--no-snapshot` on `up` or `run`, or set `snapshot_workdir=False` on `Flow` or `AgentProfile`. See [snapshot policy](docs/node_model.md#workspace-snapshots) and the [offline cross-harness example](examples/graph/07_portable.py).
 
 ## Hooks & Read-Only Consumers
 
@@ -161,13 +199,26 @@ flow = Flow(
 - **Read-Only Consumers** (`consumers=[...]`): observe events without mutating the graph.
   - Built-ins: `LiveTree()`, `TraceLogger(path)`.
 
-## Agent Skills (`SKILL.md`)
+## Guidance and agent skills
 
-- **For Claude Code / Cursor / Codex:** `spawnflow` bundles its own `SKILL.md` (`skills/spawnflow/SKILL.md`). After installing, symlink it with:
-  ```bash
-  mkdir -p ~/.claude/skills && ln -s "$(spawnflow skill path)" ~/.claude/skills/spawnflow
-  ```
-- **For `spawnflow` agents:** pass `skills=[".claude/skills", "path/to/SKILL.md"]` on `AgentProfile(...)`. Only a compact `<available_skills>` catalog is added to the system prompt; agents read the full `SKILL.md` via `bash` on demand.
+Use `spawnflow --help` and `spawnflow <command> --help` for CLI usage.
+Profiles default to a short lifecycle protocol. Choose `"none"`, `"minimal"`,
+`"full"` or an exact list of [guidance sections](docs/prompt_customization.md):
+
+```python
+from spawnflow import AgentProfile, ShellHarness
+
+lead = AgentProfile(
+    harness=ShellHarness.claude(),
+    system="Review the patch and summarize findings.",
+    guidance=["protocol", "delegation", "coordination"],
+)
+print(lead.preview_prompt("Review the parser."))
+```
+
+For on-demand [skills](docs/skills.md), pass `skills=["path/to/SKILL.md"]`
+on a profile. To install the bundled skill and references for an external
+harness, run `spawnflow skill install --target claude` (or `cursor` / `codex`).
 
 ## Development
 

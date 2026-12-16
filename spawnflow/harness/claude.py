@@ -1,41 +1,90 @@
-"""Headless Claude Code harness (`claude -p --output-format stream-json --verbose`)."""
+"""Headless Claude Code harness — thin preset over `ShellHarness.claude(...)`."""
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
-from typing import Any
 
+from ..cli import CLAUDE_DELEGATION_TOOLS
 from ..graph.types import Usage
-from .base import TurnContext, TurnResult, _build_env, _new_user_prompt, _stream_cli
+from .base import TurnContext, TurnResult
+from .native import outcome, stream
 
 
-def _format_claude_tool_cmd(name: str, inp: Any) -> str:
-    if name == "Bash" and isinstance(inp, dict) and inp.get("command"):
-        return str(inp["command"])
-    if isinstance(inp, dict):
-        brief = json.dumps(inp, ensure_ascii=False)
-        return f"{name}({brief[:300]})"
-    return f"{name}({str(inp)[:300]})"
-
-
-def _extract_tool_result_text(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for blk in content:
-            if isinstance(blk, dict) and blk.get("type") == "text":
-                parts.append(str(blk.get("text") or ""))
-            else:
-                parts.append(str(blk))
-        return "\n".join(parts)
-    return str(content) if content is not None else ""
+def _parse_claude_line(line: str, ctx: TurnContext, state: dict) -> None:
+    native = stream(ctx, state)
+    ev = native.event(line)
+    if parent := ev.get("parent_tool_use_id"):
+        native.gaps.append(f"native child outside Spawnflow: {parent}")
+        return
+    kind = ev.get("type")
+    if kind in ("assistant", "user"):
+        msg = ev.get("message")
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), (list, str)):
+            native.gaps.append(f"incomplete Claude {kind} message")
+            return
+        content = msg["content"]
+        if isinstance(content, str):
+            if kind == "assistant":
+                native.replies.append(content)
+            return
+        blocks = [b for b in content if isinstance(b, dict)]
+        if kind == "assistant":
+            tools = [b for b in blocks if b.get("type") == "tool_use"]
+            if not tools or any(b.get("id") not in native.calls for b in tools):
+                native.replies.extend(
+                    b["text"] for b in blocks if b.get("type") == "text" and b.get("text")
+                )
+            for b in tools:
+                if b.get("name") in CLAUDE_DELEGATION_TOOLS:
+                    native.gaps.append(f"native delegation outside Spawnflow: {b['name']}")
+                    continue
+                native.start(b.get("id"), b.get("name"), b.get("input"))
+            for b in blocks:
+                if b.get("type") not in ("tool_use", "text", "thinking", "redacted_thinking"):
+                    native.gaps.append(f"unsupported Claude assistant block: {b.get('type')}")
+        else:
+            results = [b for b in blocks if b.get("type") == "tool_result"]
+            details = ev.get("tool_use_result")
+            if len(results) != 1 or not isinstance(details, dict):
+                details = {}
+            for b in results:
+                cid = b.get("tool_use_id")
+                if b.get("content") is None and not details:
+                    native.gaps.append(f"missing tool result content: {cid}")
+                    continue
+                info = outcome({**details, **b})
+                if details:
+                    info["result"] = details
+                native.complete(cid, b.get("content", details), info)
+        native.flush()
+    elif kind == "result" or ("result" in ev and "session_id" in ev):
+        native.finished = True
+        if ev.get("is_error"):
+            native.gaps.append(f"Claude turn failed: {ev.get('subtype', 'error')}")
+        if ev.get("result") is not None:
+            state["text"] = str(ev["result"])
+        raw_u = ev.get("usage") or {}
+        prev_sid = ctx.meta.get("claude_session_id")
+        new_sid = str(ev["session_id"]) if ev.get("session_id") else prev_sid
+        prev_cost = float(ctx.meta.get("claude_session_cost_usd") or 0.0)
+        total_cost = float(ev.get("total_cost_usd") or 0.0)
+        delta_cost = (
+            max(0.0, total_cost - prev_cost) if (new_sid and new_sid == prev_sid) else total_cost
+        )
+        if new_sid:
+            state["session_id"] = new_sid
+            state["session_meta"] = {"claude_session_cost_usd": total_cost}
+        state["usage"] = Usage(
+            input_tokens=int(raw_u.get("input_tokens") or 0),
+            output_tokens=int(raw_u.get("output_tokens") or 0),
+            cached_tokens=int(raw_u.get("cache_read_input_tokens") or 0),
+            cost_usd=delta_cost,
+        )
 
 
 @dataclass
 class ClaudeCodeHarness:
-    """Drive an agent with headless Claude Code, streaming tool calls into graph `Node`s."""
+    """Drive an agent with headless Claude Code (`claude -p --output-format stream-json`)."""
 
     model: str | None = None
     permission_mode: str = "bypassPermissions"
@@ -45,108 +94,13 @@ class ClaudeCodeHarness:
     executable: str = "claude"
 
     async def step(self, ctx: TurnContext) -> TurnResult:
-        prev_sid = ctx.meta.get("claude_session_id")
-        prev_cost = float(ctx.meta.get("claude_session_cost_usd") or 0.0)
-        fork_from_sid: str | None = None
-        if not prev_sid and ctx.parent_meta:
-            fork_from_sid = ctx.parent_meta.get("claude_session_id")
+        from .shell import ShellHarness
 
-        prompt = _new_user_prompt(ctx, is_first=(prev_sid is None and fork_from_sid is None))
-        argv = [self.executable, "-p", prompt, "--output-format", "stream-json", "--verbose"]
-        if self.model:
-            argv.extend(["--model", self.model])
-        if self.permission_mode == "bypassPermissions":
-            argv.append("--dangerously-skip-permissions")
-        elif self.permission_mode:
-            argv.extend(["--permission-mode", self.permission_mode])
-        if self.max_budget_usd is not None:
-            argv.extend(["--max-budget-usd", f"{self.max_budget_usd:.4f}"])
-        if prev_sid:
-            argv.extend(["--resume", str(prev_sid)])
-        elif fork_from_sid:
-            argv.extend(["--resume", str(fork_from_sid), "--fork-session"])
-        argv.extend(self.extra_args)
-
-        pending_tools: dict[str, tuple[str, str]] = {}
-        result_data: dict[str, Any] | None = None
-
-        def _on_line(line: str) -> None:
-            nonlocal result_data
-            s = line.strip()
-            if not s or not s.startswith("{"):
-                return
-            try:
-                ev = json.loads(s)
-            except json.JSONDecodeError:
-                return
-            if not isinstance(ev, dict):
-                return
-
-            etype = ev.get("type")
-            if etype == "assistant":
-                msg = ev.get("message") or {}
-                blocks = msg.get("content") or []
-                asst_texts: list[str] = []
-                for blk in blocks:
-                    if not isinstance(blk, dict):
-                        continue
-                    btype = blk.get("type")
-                    if btype == "text" and blk.get("text"):
-                        asst_texts.append(str(blk["text"]))
-                    elif btype == "tool_use":
-                        tid = str(blk.get("id") or "")
-                        cmd = _format_claude_tool_cmd(
-                            str(blk.get("name") or "tool"), blk.get("input")
-                        )
-                        pending_tools[tid] = (cmd, "\n".join(asst_texts))
-                        asst_texts.clear()
-                        ctx.emit_tool_start(cmd)
-            elif etype == "user":
-                msg = ev.get("message") or {}
-                blocks = msg.get("content") or []
-                for blk in blocks:
-                    if not isinstance(blk, dict) or blk.get("type") != "tool_result":
-                        continue
-                    tid = str(blk.get("tool_use_id") or "")
-                    cmd, asst = pending_tools.pop(tid, ("tool", ""))
-                    out = _extract_tool_result_text(blk.get("content"))
-                    ctx.record_node(cmd, out, asst)
-            elif etype == "result" or ("result" in ev and "session_id" in ev):
-                result_data = ev
-
-        stdout, stderr, code = await _stream_cli(
-            argv,
-            cwd=ctx.workdir,
-            env=_build_env(ctx.env, ctx.bin_dir),
+        return await ShellHarness.claude(
+            model=self.model,
+            permission_mode=self.permission_mode,
+            max_budget_usd=self.max_budget_usd,
+            extra_args=self.extra_args,
             timeout=self.timeout,
-            on_line=_on_line,
-        )
-
-        text = stdout.strip() or stderr.strip()
-        usage = Usage()
-        if result_data is not None:
-            new_sid = str(result_data["session_id"]) if result_data.get("session_id") else prev_sid
-            cum_cost = float(result_data.get("total_cost_usd") or 0.0)
-            delta_cost = (
-                max(0.0, cum_cost - prev_cost) if (new_sid and new_sid == prev_sid) else cum_cost
-            )
-            if new_sid:
-                ctx.set_meta(claude_session_id=new_sid, claude_session_cost_usd=cum_cost)
-            text = str(result_data.get("result") or text)
-            u = result_data.get("usage") or {}
-            usage = Usage(
-                input_tokens=int(u.get("input_tokens") or 0),
-                output_tokens=int(u.get("output_tokens") or 0),
-                cached_tokens=int(u.get("cache_read_input_tokens") or 0),
-                cost_usd=delta_cost,
-            )
-        elif code != 0 and stderr:
-            text = f"[claude exit {code}]: {stderr.strip()}"
-
-        return TurnResult(
-            text=text,
-            usage=usage,
-            wants_idle=True,
-            idle_reason="turn_done",
-            event_data={"text": text[:200], "usage": usage.as_dict()},
-        )
+            executable=self.executable,
+        ).step(ctx)

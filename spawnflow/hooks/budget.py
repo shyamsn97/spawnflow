@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ..graph import Agent, Graph, NodeState
+from ..graph import Agent, Graph, NodeState, Usage
 from .base import Stop
 
 if TYPE_CHECKING:
@@ -20,7 +20,13 @@ BUDGET_WARN_TEXT = (
 
 @dataclass
 class Budget:
-    """Token / USD / wall-clock / turn cap enforced as a Hook (whole graph or subtree)."""
+    """Token, dollar, wall-clock, or harness-round cap for a graph or subtree.
+
+    `turns` counts rounds closed by `commit_step`. The Engine reserves one
+    for each dispatched round, not each recorded tool batch.
+    Token and dollar totals include `llm_query` charged to the
+    agents in scope; a whole-graph budget also includes unattributed usage.
+    """
 
     tokens: int | None = None
     usd: float | None = None
@@ -63,17 +69,25 @@ class Budget:
             return flow.elapsed(g)
         return max(0.0, time.time() - g.agent(rid).created_at)
 
+    def _usage(self, g: Graph) -> Usage:
+        if self._root_id() is None:
+            return g.usage()
+        return g.usage(self._scope(g))
+
+    def _turn_count(self, flow: Flow, g: Graph) -> int:
+        # Only the Engine sees outstanding assignments. Offline callers see
+        # committed rounds, and a subtree never pays for siblings' leases.
+        reserved = getattr(flow, "in_flight_turns", ())
+        return sum(agent.turns + (agent.id in reserved) for agent in self._scope(g))
+
     def spent(self, flow: Flow, g: Graph) -> bool:
-        scope = self._scope(g)
-        u = g.usage(scope)
+        u = self._usage(g)
         if self.tokens is not None and u.total_tokens >= self.tokens:
             return True
         if self.usd is not None and u.cost_usd >= self.usd:
             return True
-        if self.turns is not None:
-            steps = sum(a.steps for a in scope)
-            if steps >= self.turns:
-                return True
+        if self.turns is not None and self._turn_count(flow, g) >= self.turns:
+            return True
         return self.seconds is not None and self._elapsed(flow, g) >= self.seconds
 
     def nearly_spent(self, flow: Flow, g: Graph) -> bool:
@@ -81,12 +95,7 @@ class Budget:
             return True
         if self.seconds is not None and self._elapsed(flow, g) >= FINAL_TURN_AT * self.seconds:
             return True
-        if self.turns is not None:
-            scope = self._scope(g)
-            steps = sum(a.steps for a in scope)
-            if steps + 1 >= self.turns:
-                return True
-        return False
+        return self.turns is not None and self._turn_count(flow, g) + 1 >= self.turns
 
     # ---- Hook seams ----
 
@@ -101,6 +110,10 @@ class Budget:
     def before_step(self, flow: Flow, agent: Agent) -> str | Stop | None:
         if not self._in_scope(agent):
             return None
+        # A turn limit stops the next round. Token and dollar spend is known
+        # only after a round returns, so those caps allow one wrap-up round.
+        if self.turns is not None and self._turn_count(flow, agent.graph) >= self.turns:
+            return Stop("budget spent")
         if agent.id in self._warned:
             return Stop("budget spent")
         if self.nearly_spent(flow, agent.graph):

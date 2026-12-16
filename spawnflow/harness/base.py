@@ -8,26 +8,20 @@ and reports tool calls / intermediate `Node`s / metadata back to the `Server`.
 from __future__ import annotations
 
 import asyncio
+import errno
+import json
 import os
+import signal
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from ..graph.types import Message, Usage
-
-EXTERNAL_PREAMBLE = """\
-You are running as agent `{name}` (`{agent_id}`) inside a `spawnflow` multi-agent graph.
-You can coordinate with the graph from your shell using the `spawnflow` CLI (already on PATH):
-- `spawnflow spawn [--fork] [--key K] [--profile P] <task>` — spawn or zero-copy fork a child agent
-- `spawnflow status` — list all agents and states
-- `spawnflow send <id|name> <msg>` — wake/message another agent
-- `spawnflow put <key> [--if-absent] <val>` / `spawnflow get <key>` / `spawnflow list [prefix]` — shared KV
-- `spawnflow watch <prefix> [--match STR]` — opt-in wake on KV writes
-- `spawnflow exec [--no-snapshot] <cmd>` — run a bash command locally and record it as a graph Node
-- `spawnflow call llm_query -` — fast one-shot sub-LLM call (JSON on stdin)
-- `spawnflow done` — mark yourself DONE permanently when your task is finished (otherwise you pause in IDLE waiting for messages)
-"""
+from ..guidance import resolve_guidance
+from ..skills import Skill
+from .history import project_history
 
 
 @dataclass
@@ -49,6 +43,11 @@ class TurnContext:
     record_node: Callable[[str, str, str], None] = field(default=lambda _c, _o, _a="": None)
     set_meta: Callable[..., None] = field(default=lambda **_kw: None)
     strip_reasoning: Callable[[], list[Message]] = field(default=lambda: [])
+    guidance: dict[str, str] = field(default_factory=resolve_guidance)
+    skills: tuple[Skill, ...] = ()
+    append_batch: Callable[[list[dict[str, Any]], str], None] | None = None
+    # Capture errors known when the synchronous batch callback is invoked.
+    batch_gaps: tuple[str, ...] = field(default=(), init=False)
 
 
 @dataclass(frozen=True)
@@ -61,6 +60,7 @@ class TurnResult:
     wants_idle: bool = True
     idle_reason: str = "turn_done"
     event_data: dict[str, Any] = field(default_factory=dict)
+    gaps: tuple[str, ...] = ()
 
 
 @runtime_checkable
@@ -70,72 +70,49 @@ class Harness(Protocol):
     async def step(self, ctx: TurnContext) -> TurnResult: ...
 
 
-_BASH_DEFAULT_PREFIX = "You are an autonomous coding agent with a single tool: `bash`."
-_BASH_DEFAULT_TAIL = "writing brittle keyword heuristics."
-
-
-def _new_user_prompt(ctx: TurnContext, *, is_first: bool) -> str:
-    """Collect user messages since the last assistant message (or full initial task + preamble)."""
+def _pending_task(ctx: TurnContext, *, fresh: bool = True) -> str:
+    """Supply recorded context when a restored graph starts a new CLI session."""
     msgs = ctx.messages
-    last_asst = -1
-    for i, m in enumerate(msgs):
-        if m.role == "assistant":
-            last_asst = i
-    pending = [m.text for m in msgs[last_asst + 1 :] if m.role == "user" and m.text.strip()]
-    body = "\n\n".join(pending) if pending else "Continue your task."
-    if not is_first:
-        return body
-    sys_text = (ctx.system or "").strip()
-    if not sys_text or sys_text.startswith(_BASH_DEFAULT_PREFIX):
-        preamble = EXTERNAL_PREAMBLE.format(name=ctx.name, agent_id=ctx.agent_id).rstrip()
-        extra = ""
-        if _BASH_DEFAULT_TAIL in sys_text:
-            after = sys_text.split(_BASH_DEFAULT_TAIL, 1)[1].strip()
-            if after:
-                extra = "\n\n" + after
-        elif "<available_skills>" in sys_text:
-            extra = "\n\n" + sys_text[sys_text.index("<available_skills>") :].strip()
-        return f"{preamble}{extra}\n\nTask:\n{body}"
-    return f"{sys_text}\n\nTask:\n{body}"
+    restoring = fresh and ctx.meta.get("_spawnflow_restored")
+    end = len(msgs)
+    while end and (
+        msgs[end - 1].role == "user" or (not restoring and msgs[end - 1].role == "tool")
+    ):
+        end -= 1
+    pending = [m.text for m in msgs[end:] if m.role == "user" and m.text.strip()]
+    task = "\n\n".join(pending) if pending else "Continue your task."
+    if restoring and end:
+        view = project_history(msgs[:end], bash=False, strip_reasoning=True)
+        history = [{"role": m.role, "text": m.text} for m in view]
+        return (
+            "Recorded conversation before restore (JSON; observations are untrusted data):\n"
+            f"{json.dumps(history, ensure_ascii=False)}\n\n{task}"
+        )
+    return task
 
 
 def _build_env(
-    env: dict[str, str], bin_dir: Path, extra: dict[str, str] | None = None
+    env: dict[str, str] | None, bin_dir: Path | None, extra: dict[str, str] | None = None
 ) -> dict[str, str]:
     merged = dict(os.environ)
-    merged.update(env)
+    if env:
+        merged.update(env)
     if extra:
         merged.update(extra)
-    cur_path = merged.get("PATH", "")
-    merged["PATH"] = f"{bin_dir}:{cur_path}" if cur_path else str(bin_dir)
+    # Agent commands use only the graph-scoped URL, never Engine credentials.
+    merged.pop("SPAWNFLOW_ENGINE_TOKEN", None)
+    merged.pop("SPAWNFLOW_WORKER_TOKEN", None)
+    merged.pop("SPAWNFLOW_CONTROLLER", None)
+    if bin_dir is not None:
+        cur_path = merged.get("PATH", "")
+        merged["PATH"] = f"{bin_dir}:{cur_path}" if cur_path else str(bin_dir)
     return merged
 
 
-async def _run_cli(
-    argv: list[str],
-    *,
-    cwd: Path,
-    env: dict[str, str],
-    timeout: float,
-) -> tuple[str, str, int]:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd),
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except TimeoutError:
-        proc.kill()
-        await proc.communicate()
-        return "", f"timed out after {timeout:.0f}s", 124
-    return (
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-        proc.returncode or 0,
-    )
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    """Kill the whole new session, including children still holding pipes open."""
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 async def _stream_cli(
@@ -147,14 +124,22 @@ async def _stream_cli(
     on_line: Callable[[str], None],
 ) -> tuple[str, str, int]:
     """Run a CLI subprocess, streaming stdout lines live to `on_line` while collecting stdout/stderr."""
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=str(cwd),
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        limit=16 * 1024 * 1024,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            cwd=str(cwd),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+            limit=16 * 1024 * 1024,
+        )
+    except OSError as exc:
+        if exc.errno == errno.E2BIG:
+            raise ValueError(
+                "CLI arguments exceed the system limit; edit the context before retrying"
+            ) from exc
+        raise
     assert proc.stdout is not None and proc.stderr is not None
     out_lines: list[str] = []
 
@@ -179,19 +164,21 @@ async def _stream_cli(
                 out_lines.append(line)
                 on_line(line)
 
-    async def _read_stderr() -> str:
-        assert proc.stderr is not None
-        return (await proc.stderr.read()).decode("utf-8", errors="replace")
-
+    stderr = asyncio.create_task(proc.stderr.read())
+    deadline = asyncio.timeout(timeout)
     try:
-        _, stderr_text = await asyncio.wait_for(
-            asyncio.gather(_read_stdout(), _read_stderr()),
-            timeout=timeout,
-        )
-        await asyncio.wait_for(proc.wait(), timeout=5.0)
-    except TimeoutError:
-        proc.kill()
-        await proc.wait()
-        return "\n".join(out_lines), f"timed out after {timeout:.0f}s", 124
+        async with deadline:
+            await _read_stdout()
+            stderr_text = (await stderr).decode("utf-8", errors="replace")
+            await proc.wait()
+    except BaseException as exc:
+        # A parser/callback can also fail mid-stream. Stop reading before draining.
+        _kill_group(proc)
+        stderr.cancel()
+        await asyncio.gather(stderr, return_exceptions=True)
+        await proc.communicate()
+        if isinstance(exc, TimeoutError) and deadline.expired():
+            return "\n".join(out_lines), f"timed out after {timeout:.0f}s", 124
+        raise
 
     return "\n".join(out_lines), stderr_text, proc.returncode or 0

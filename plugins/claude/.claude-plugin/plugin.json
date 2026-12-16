@@ -1,0 +1,6 @@
+{
+  "name": "spawnflow",
+  "author": {"name": "Shyam Sudhakaran"},
+  "version": "0.1.0",
+  "description": "Capture visible prompts, tool results and subagents in a pinned Spawnflow graph."
+}

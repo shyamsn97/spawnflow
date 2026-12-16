@@ -43,7 +43,6 @@ if str(AUTORESEARCH_DIR) not in sys.path:
 import modal_runner  # noqa: E402
 
 from spawnflow import (  # noqa: E402
-    DEFAULT_PROMPT,
     AgentProfile,
     AutoResume,
     Budget,
@@ -303,8 +302,6 @@ def main() -> None:
 
     lock = threading.Lock()
     state: dict[str, Any] = {"submitted": 0, "best_bpb": baseline_bpb, "best_trial": "baseline"}
-    flow_holder: dict[str, Flow] = {}
-
     def trials() -> dict[str, Any]:
         """Return all trials from `graph/kv/trials/` ranked best-first, plus remaining budget."""
         with lock:
@@ -373,15 +370,12 @@ def main() -> None:
             parent=parent_agent,
             workdir=wd,
             key=name,
+            meta={
+                "base_trial": base_trial,
+                "base_archive_ref": f"archive/{base_trial}",
+                "trials": [],
+            },
         )
-        child.tag(
-            base_trial=base_trial,
-            base_archive_ref=f"archive/{base_trial}",
-            trials=list(child.meta.get("trials") or []),
-        )
-        flow_obj = flow_holder.get("flow")
-        if flow_obj is not None:
-            flow_obj.wake(g)
         return {
             "status": "spawned",
             "agent_id": child.id,
@@ -542,22 +536,18 @@ def main() -> None:
         return row
 
     def _make_profile(harness_name: str, model: str, extra_sys: str = "") -> AgentProfile:
-        sys_prompt = DEFAULT_PROMPT + extra_sys
+        harness = None
         if harness_name == "codex":
-            return AgentProfile(harness=CodexHarness(model=model, timeout=900.0), system=sys_prompt)
-        if harness_name == "claude":
-            extra_args = ("--append-system-prompt", extra_sys) if extra_sys.strip() else ()
+            harness = CodexHarness(model=model, timeout=900.0)
+        elif harness_name == "claude":
             per_peer_cap = args.max_usd / max(1, args.parallel) if args.max_usd else None
-            return AgentProfile(
-                harness=ClaudeCodeHarness(
-                    model=model,
-                    max_budget_usd=per_peer_cap,
-                    timeout=900.0,
-                    extra_args=extra_args,
-                ),
-                system=sys_prompt,
-            )
-        return AgentProfile(model=model, system=sys_prompt)
+            harness = ClaudeCodeHarness(model=model, max_budget_usd=per_peer_cap, timeout=900.0)
+        return AgentProfile(
+            model=model,
+            harness=harness,
+            system=extra_sys,
+            guidance=["protocol", "coordination", "research"],
+        )
 
     impl_model = args.implementer_model or args.model
     hooks: list[Any] = [
@@ -596,8 +586,6 @@ def main() -> None:
         concurrency=args.parallel + 1,
         runner=_LongBashRunner(),
     )
-    flow_holder["flow"] = flow
-
     started = time.monotonic()
     flow.run(g)
     elapsed_min = (time.monotonic() - started) / 60.0

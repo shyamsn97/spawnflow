@@ -55,6 +55,24 @@ class Usage:
         )
 
 
+def _normalize_call(call: dict[str, Any]) -> dict[str, Any]:
+    """Expose both structured arguments and the legacy Bash shortcuts."""
+    tc = dict(call)
+    if "name" not in tc and "command" in tc:
+        tc["name"] = "bash"
+    if tc.get("name") in ("bash", "Bash"):
+        if "input" not in tc and "command" in tc:
+            tc["input"] = {"command": tc["command"]}
+            if tc.get("timeout") is not None:
+                tc["input"]["timeout"] = tc["timeout"]
+        args = tc.get("input")
+        if isinstance(args, dict):
+            for key in ("command", "timeout"):
+                if key in args:
+                    tc[key] = args[key]
+    return tc
+
+
 @dataclass(frozen=True)
 class Message:
     sha: str
@@ -65,6 +83,7 @@ class Message:
     call_id: str | None = None
     reasoning_items: tuple[dict[str, Any], ...] = ()
     usage: Usage = Usage()
+    outcome: dict[str, Any] = field(default_factory=dict)
 
     @property
     def all_tool_calls(self) -> tuple[dict[str, Any], ...]:
@@ -74,31 +93,34 @@ class Message:
 
     @classmethod
     def from_obj(cls, sha: str, obj: dict[str, Any]) -> Message:
-        tcs = tuple(obj.get("tool_calls") or ())
-        tc = obj.get("tool_call") or (tcs[0] if tcs else None)
+        calls = obj.get("tool_calls") or ()
+        if not calls and obj.get("tool_call"):
+            calls = (obj["tool_call"],)
+        tcs = tuple(_normalize_call(tc) for tc in calls)
         return cls(
             sha=sha,
             role=obj["role"],
             text=obj.get("text", ""),
-            tool_call=tc,
+            tool_call=tcs[0] if tcs else None,
             tool_calls=tcs,
             call_id=obj.get("call_id"),
             reasoning_items=tuple(obj.get("reasoning_items") or ()),
             usage=Usage.from_dict(obj.get("usage")),
+            outcome=dict(obj.get("outcome") or {}),
         )
 
     def as_obj(self) -> dict[str, Any]:
         out: dict[str, Any] = {"role": self.role, "text": self.text}
-        if self.tool_calls:
-            out["tool_calls"] = list(self.tool_calls)
-            out["tool_call"] = self.tool_calls[0]
-        elif self.tool_call is not None:
-            out["tool_call"] = self.tool_call
+        if calls := self.all_tool_calls:
+            out["tool_calls"] = [_normalize_call(tc) for tc in calls]
+            out["tool_call"] = out["tool_calls"][0]
         if self.call_id is not None:
             out["call_id"] = self.call_id
+        if self.outcome:
+            out["outcome"] = self.outcome
         if self.reasoning_items:
             out["reasoning_items"] = list(self.reasoning_items)
-        if self.usage.total_tokens or self.usage.cost_usd:
+        if self.usage.total_tokens or self.usage.cached_tokens or self.usage.cost_usd:
             out["usage"] = self.usage.as_dict()
         return out
 
@@ -205,18 +227,17 @@ def _store_message(
     call_id: str | None = None,
     reasoning_items: Iterable[dict[str, Any]] | None = None,
     usage: Usage | None = None,
+    outcome: dict[str, Any] | None = None,
 ) -> str:
-    payload: dict[str, Any] = {"role": role, "text": text}
-    tcs = list(tool_calls) if tool_calls is not None else ([tool_call] if tool_call else [])
-    if tcs:
-        payload["tool_calls"] = tcs
-        payload["tool_call"] = tcs[0]
-    if call_id is not None:
-        payload["call_id"] = call_id
-    if reasoning_items:
-        payload["reasoning_items"] = list(reasoning_items)
-    if usage is not None and (
-        usage.input_tokens or usage.output_tokens or usage.cached_tokens or usage.cost_usd
-    ):
-        payload["usage"] = usage.as_dict()
-    return store.put_obj("message", payload)
+    message = Message(
+        sha="",
+        role=role,
+        text=text,
+        tool_call=tool_call,
+        tool_calls=tuple(tool_calls or ()),
+        call_id=call_id,
+        reasoning_items=tuple(reasoning_items or ()),
+        usage=usage or Usage(),
+        outcome=outcome or {},
+    )
+    return store.put_obj("message", message.as_obj())

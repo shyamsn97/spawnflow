@@ -82,7 +82,9 @@ class Compact:
             or (str(getattr(prof.harness, "model", "") or "") if prof is not None else None)
             or None
         )
-        summary = await flow.llm_query(transcript, model=target_model, system=self.prompt)
+        summary = await flow.llm_query(
+            transcript, model=target_model, system=self.prompt, agent=agent
+        )
         agent.compact(
             summary.strip() or "(empty summary)",
             keep_head=self.keep_head,

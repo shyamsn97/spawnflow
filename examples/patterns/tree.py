@@ -1,37 +1,47 @@
-"""Minimal self-replicating tree pattern: root spawns workers under a subtree `Budget`."""
+"""Minimal self-replicating tree pattern: root spawns workers under `Budget` + `MaxDepth`."""
 
 from __future__ import annotations
 
-import asyncio
+import argparse
+import shutil
 from pathlib import Path
 
-from rlmflow import Agent, Budget, Flow, Graph
+from spawnflow import AgentProfile, Budget, Flow, Graph, MaxDepth
 
 
-async def run_tree(task: str, *, out_dir: Path, model: str = "gpt-5") -> Graph:
-    g = Graph.open(out_dir)
-    root = g.spawn(
-        f'{task}\n\nSplit independent subtasks using `rlm spawn --agent worker "..."`, '
-        "reply without calling bash to pause while they run, then collect with `rlm get <id>`.",
+def run_tree(task: str, *, out_dir: Path, model: str = "gpt-5.4-mini") -> Graph:
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    g = Graph.open(out_dir / "graph")
+    g.spawn(
+        "lead",
+        f'{task}\n\n1. Run `spawnflow watch results/` first.\n'
+        '2. Split into 2 independent subtasks using `spawnflow spawn --profile worker --name w_N "<subtask>; put your summary under results/w_N and run spawnflow done"`.\n'
+        "3. Run `spawnflow idle` while they work.\n"
+        "4. When woken, read `spawnflow list results/` and `spawnflow get results/<k>`, write a concise synthesis to `spawnflow put results/final \"...\"`, and run `spawnflow done`.",
         name="root",
-        agent="lead",
     )
     flow = Flow(
-        {
-            "lead": Agent(model=model, max_depth=1),
-            "worker": Agent(model=model, max_depth=0),
+        profiles={
+            "lead": AgentProfile(model=model),
+            "worker": AgentProfile(model=model),
         },
-        concurrency=6,
+        hooks=[Budget(seconds=180, usd=2.0), MaxDepth(1)],
+        concurrency=4,
     )
-    flow.add_budget(Budget(root=root, seconds=300, usd=5.0))
-    await flow.run(g)
+    flow.run(g)
+    print(g.format_tree())
+    print("\nFinal:", g.get("results/final"))
     return g
 
 
 if __name__ == "__main__":
-    asyncio.run(
-        run_tree(
-            "Summarize the pros and cons of SQLite vs. content-addressed object stores.",
-            out_dir=Path("examples/_runs/tree"),
-        )
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", default="gpt-5.4-mini")
+    p.add_argument("--out-dir", default="examples/_runs/patterns/tree")
+    args = p.parse_args()
+    run_tree(
+        "Summarize the pros and cons of SQLite vs. content-addressed object stores.",
+        out_dir=Path(args.out_dir),
+        model=args.model,
     )

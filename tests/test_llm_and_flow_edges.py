@@ -19,6 +19,26 @@ from spawnflow.graph import ObjectStore
 from spawnflow.harness.llm import _parse_bash_args, _to_responses_input
 
 
+def test_add_hooks_only_changes_future_runs(tmp_path: Path) -> None:
+    seen = []
+
+    class Hook:
+        def start(self, flow, graph):
+            seen.append(self)
+            if self is first and len(seen) == 1:
+                flow.add_hooks(later)
+                assert not flow.has_hook(graph, later)
+
+    first, second, existing, last, later = (Hook() for _ in range(5))
+    flow = Flow({"peer": AgentProfile(model="offline")}, hooks=[existing])
+    assert flow.add_hooks().add_hooks(first, second, prepend=True).add_hooks(last) is flow
+    flow.run(Graph.open(tmp_path / "one"))
+    assert seen == [first, second, existing, last]
+    flow.run(Graph.open(tmp_path / "two"))
+    assert seen[4:] == [first, second, existing, last, later]
+    assert flow.add_hooks(last).hooks.count(last) == 2
+
+
 def test_parse_bash_args_handles_bad_json() -> None:
     bad = _parse_bash_args("{not json", "tc_1")
     assert bad["invalid"]
